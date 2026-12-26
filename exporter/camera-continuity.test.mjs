@@ -1756,6 +1756,29 @@ test('花坛喷泉与星空：极限高密度琶音与双踩底鼓下旧涟漪�
   const fountain = new m.FountainScene({ ...init, music: denseMusic, lyrics }, 'pulse');
   verifySceneRipples('fountain', fountain, 0.68);
 
+  // 水柱、飞沫和倒影应复用同一份出水记录；验证涟漪与实际弹道的时间和坐标一致。
+  const sprayUniforms = scene => scene.scene.getObjectByName('喷泉水束').material.uniforms;
+  const streams = fountain.scene.getObjectByName('喷泉水束');
+  const ends = streams.geometry.getAttribute('aEnds');
+  for (const name of ['回落水珠', '水流倒影', '喷口与落水']) {
+    const obj = fountain.scene.getObjectByName(name);
+    assert.equal(obj.geometry.getAttribute('aEnds'), ends);
+    assert.equal(obj.material.uniforms.uPressure.value, sprayUniforms(fountain).uPressure.value);
+  }
+  const launches = fountain.water.events.filter(e => e.t > 9.3 && e.t < 10.8);
+  assert.ok(launches.length > 0);
+  for (const e of launches) {
+    fountain.water.update(e.t);
+    const { uHead, uPressure } = sprayUniforms(fountain);
+    const { data, width } = uPressure.value.image;
+    const jet = 19 + e.ring * 12 + e.note;
+    const x = uHead.value, i = Math.floor(x);
+    const sample = k => data[(jet * width + k % width) * 4];
+    const landingT = e.t + sample(i) + (x - i) * (sample(i + 1) - sample(i));
+    assert.ok(fountain.ripples.some(r => Math.abs(r.t - landingT) < 1e-5 &&
+      Math.hypot(r.x - ends.getZ(jet), r.z - ends.getW(jet)) < 1e-5), '水包应在实际落水处激起涟漪');
+  }
+
   const starry = new m.StarryScene({ ...init, music: denseMusic, lyrics }, 'pulse');
   verifySceneRipples('starry', starry, 0.74);
 
@@ -1828,6 +1851,9 @@ test('花坛喷泉与星空：极限高密度琶音与双踩底鼓下旧涟漪�
     fountain.update({ t: 14.8, dt: 0.05, shotT: 4.8, shot: mkShot('fountain'), music: denseMusic, lyrics, palette, fx: m.defaultFx(), aspect: 16 / 9 });
     fountain.update({ t: 0.05, dt: 0.05, shotT: 0.05, shot: mkShot('fountain'), music: denseMusic, lyrics, palette, fx: m.defaultFx(), aspect: 16 / 9 });
     fountain.update({ t: checkT, dt: 0.05, shotT: checkT - sec.start, shot: mkShot('fountain'), music: denseMusic, lyrics, palette, fx: m.defaultFx(), aspect: 16 / 9 });
+    assert.equal(sprayUniforms(fountain).uHead.value, sprayUniforms(freshF).uHead.value);
+    assert.deepEqual(sprayUniforms(fountain).uPressure.value.image.data, sprayUniforms(freshF).uPressure.value.image.data,
+      '回拖后，仍在空中的水滴应保留原有的发射速度和流量');
     assert.equal(fountain.uniforms.uRippleCount.value, freshF.uniforms.uRippleCount.value, `Fountain Seek 幂等性 rCount @ t=${checkT}`);
     for (let i = 0; i < freshF.uniforms.uRippleCount.value; i++) {
       const a = fountain.uniforms.uRippleA.value[i];

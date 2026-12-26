@@ -1,15 +1,9 @@
-// 花坛喷泉 (Courtyard Musical Fountain): 现代流光音乐喷泉与双层封面色花海庭院场景。
-// 空间构图（由内向外四层结构，纯时间函数 f(t) 驱动，零状态累积，支持任意拖动与离线 MP4 导出）：
-// 1. 核心三阶水舞：池心冲天主水柱与内冠副柱（随底鼓与段落能量冲起）+ 中圈 12 组音阶抛物线交织水拱（随主旋律/键盘和弦腾跃追逐）
-//    + 外圈 36 道环状波浪水冠（随频谱与军鼓如水莲盛开）；
-// 2. 池面与琉璃封面：开阔圆形镜面水池，水底中心镶嵌圆形琉璃质感的专辑封面徽章，透过清澈水波与解析式落水同心涟漪自然折射，
-//    实时映出上方发光水幕、花海灯火与反拍开镲星芒焦散；
-// 3. 双层环绕花海：温润石砌双层阶梯花坛内嵌隐藏洗墙灯带，GPU 实例化渲染约 4200 朵双层曲面透光立体花簇与 3000 簇绿植叶片，
-//    随微风摇曳并在底鼓光波掠过时由内向外泛起流光花浪；
-// 4. 全域封面色彩与明暗自适应：读取封面的色相、饱和度与整体明度分布，自动驱动天幕、水雾光束、水下射灯与花海深浅色阶。
+// 花坛喷泉。池底封面与双层花坛保留原始色调，喷流按出水时刻的压力做弹道运动。
+import { addGarden } from './fountainGarden.ts';
+import { arcLanding, fountainEnergy, FountainWater, type ArcLaunchEvent } from './fountainWater.ts';
 import * as THREE from 'three';
 import type { FrameCtx, MvScene, SceneInit, Shot } from './types.ts';
-import { clamp01, inOutCubic, lerp, rng, smooth } from './types.ts';
+import { clamp01, inOutCubic, lerp, rng } from './types.ts';
 import { blendCameraPose, poseLookAt, stableShotSeed } from './cameraBlend.ts';
 import { LyricRig } from './lyricRig.ts';
 import { voiceFaces } from './lyricBlock.ts';
@@ -17,29 +11,16 @@ import { lastIndex, type Music } from '../director/music.ts';
 import type { Palette } from '../render/palette.ts';
 import { colorFromHsl, extractCoverTone, linearVec3FromHsl, tuneCoverStop } from './coverTone.ts';
 
-/** 池面最大并发落水涟漪数量（按旋律最小间隔 85ms 与底鼓最小间隔 220ms 的抽屉原理严格上界扩容，配合 uRippleCount 动态上界与 uZero 屏障保障零挤出与高帧率） */
-const MAX_RIPPLES = 72;
+// 旋律最短间隔 85ms，最长寿命 3.876s，加上内外圈飞行时差约 1.04s；另有 21 条底鼓涟漪。
+const MAX_RIPPLES = 80;
 /** 单个池面涟漪最长生命周期上界（秒），用于历史事件二分扫描快速截止 */
 const MAX_RIPPLE_LIFE = 4.8;
 /** 花坛双层花海最大并发底鼓环形绽放光浪数量（覆盖 1.72s 寿命内全部 220ms 间隔底鼓） */
 const MAX_KICK_WAVES = 8;
-/** 抛物线水拱单次脉冲飞行时长（秒），水包到达终点瞬间在池面落点激起涟漪 */
-const ARC_FLIGHT = 0.56;
 /** 水池水面半径与池底琉璃封面半径（世界单位） */
 const POOL_RADIUS = 8.55;
 const MEDALLION_RADIUS = 5.32;
 const CAM_FOV = 48;
-
-interface ArcLaunchEvent {
-  /** 发射时刻（秒） */
-  t: number;
-  /** 半音音级 [0..11] */
-  note: number;
-  /** 脉冲强度 [0..1.2] */
-  amp: number;
-  /** 内外圈标志：0 为外圈向内交织水拱，1 为内圈向外绽放水拱 */
-  ring: number;
-}
 
 interface SplashRippleEvent {
   /** 涟漪起始时刻（秒） */
@@ -81,7 +62,6 @@ function computeCoverLuminance(pixels: Uint8ClampedArray, fallbackLight: boolean
 /** 预提取全曲抛物线水拱发射事件、落水涟漪与花坛底鼓光浪时间轴（100% 确定性纯函数） */
 function buildFountainEvents(music: Music, seed: number): {
   arcEvents: ArcLaunchEvent[];
-  arcTimes: Float64Array;
   ripples: SplashRippleEvent[];
   rippleTimes: Float64Array;
   kickWaveTimes: Float64Array;
@@ -93,15 +73,7 @@ function buildFountainEvents(music: Music, seed: number): {
 
   const sectionGainAt = (eventT: number): number => {
     const clampedT = Math.max(0, Math.min(Math.max(0, music.duration - 1e-3), eventT));
-    const sec = music.section(clampedT);
-    const label = sec?.label ?? 'verse';
-    const secDrive = label === 'drop' ? 1.0
-      : label === 'chorus' ? 0.90
-      : label === 'build' || label === 'pre' ? 0.68
-      : label === 'intro' || label === 'break' || label === 'outro' ? 0.32
-      : 0.48;
-    const secEnergy = clamp01(secDrive * 0.65 + (sec?.energy ?? 0.5) * 0.35);
-    return 0.72 + 0.35 * secEnergy;
+    return 0.72 + 0.35 * fountainEnergy(music.section(clampedT));
   };
 
   const leadHits = music.roleHits('lead', 0, music.duration);
@@ -129,18 +101,13 @@ function buildFountainEvents(music: Music, seed: number): {
     const ring = (seq + item.ring) % 2;
     seq++;
     const amp = Math.min(1.2, 0.48 + 0.65 * item.s);
-    arcEvents.push({ t: item.t, note, amp, ring });
-
-    // 水拱脉冲经过 ARC_FLIGHT 秒落入水面，在精确落水点激起同心涟漪
-    const baseAngle = (note / 12) * Math.PI * 2 + (ring === 0 ? 0 : Math.PI / 12);
-    const landAngle = baseAngle + (ring === 0 ? 0.52 : -0.44);
-    const landR = ring === 0 ? 1.92 : 6.72;
-    const landT = item.t + ARC_FLIGHT;
+    const event = { t: item.t, note, amp, ring };
+    arcEvents.push(event);
+    const { x, z, t: landT } = arcLanding(music, event);
     const tau = 0.78 + 0.24 * random();
     ripples.push({
       t: landT,
-      x: Math.cos(landAngle) * landR,
-      z: Math.sin(landAngle) * landR,
+      x, z,
       maxRadius: 2.5 + 1.5 * item.s + 0.4 * random(),
       amp: (0.44 + 0.42 * item.s) * sectionGainAt(landT),
       tau,
@@ -171,7 +138,6 @@ function buildFountainEvents(music: Music, seed: number): {
   ripples.sort((a, b) => a.t - b.t);
   return {
     arcEvents,
-    arcTimes: Float64Array.from(arcEvents, e => e.t),
     ripples,
     rippleTimes: Float64Array.from(ripples, r => r.t),
     kickWaveTimes: Float64Array.from(kickWaves),
@@ -335,73 +301,21 @@ function buildSinglePetalGeometry(): THREE.InstancedBufferGeometry {
   return geo;
 }
 
-/** 构建 5 翼黄金角错位修长流线水束簇几何体（任意平视或俯瞰角度均纤秀立体，无扁平纸片或肥大圆锥感） */
-function buildWaterColumnGeometry(): THREE.InstancedBufferGeometry {
-  const positions: number[] = [];
-  const uvs: number[] = []; // x: 横向[0..1], y: 高度[0..1]
-  const indices: number[] = [];
-
-  const planes = 5;
-  const ySegs = 28;
-  for (let p = 0; p < planes; p++) {
-    const base = positions.length / 3;
-    const ang = (p / planes) * Math.PI + (p % 2) * 0.11;
-    const ca = Math.cos(ang);
-    const sa = Math.sin(ang);
-    const widthVar = 0.88 + 0.22 * ((p * 3) % 5) / 4;
-    for (let y = 0; y <= ySegs; y++) {
-      const v = y / ySegs;
-      // 喷口纤细凝练，中段修长挺拔，仅顶端受重力自然微散成细碎水珠冠
-      const halfW = (0.085 + 0.125 * Math.pow(v, 0.88) + 0.085 * v * v * v) * widthVar;
-      for (let s = -1; s <= 1; s += 2) {
-        positions.push(ca * s * halfW, v, sa * s * halfW);
-        uvs.push(s * 0.5 + 0.5, v);
-      }
-    }
-    for (let y = 0; y < ySegs; y++) {
-      const i0 = base + y * 2;
-      indices.push(i0, i0 + 2, i0 + 1, i0 + 1, i0 + 2, i0 + 3);
-    }
-  }
-
-  const geo = new THREE.InstancedBufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  return geo;
-}
-
-/** 构建屏幕朝向展宽的抛物线水晶水束基础网格（沿轨迹参数 s ∈ [0..1] 加密细分 56 段，曲线丝滑圆润） */
-function buildParabolicRibbonGeometry(segs = 56): THREE.InstancedBufferGeometry {
-  const positions: number[] = [];
-  const uvs: number[] = []; // x: side(0..1), y: s(0..1)
-  const indices: number[] = [];
-
-  for (let i = 0; i <= segs; i++) {
-    const s = i / segs;
-    positions.push(-1, s, 0, 1, s, 0);
-    uvs.push(0, s, 1, s);
-    if (i < segs) {
-      const b = i * 2;
-      indices.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
-    }
-  }
-  const geo = new THREE.InstancedBufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  return geo;
-}
-
 /** 构建双层环绕石砌花坛与水池边沿旋转体几何体（从池壁 r=8.32 起步，彻底消除 r=0 极点退化三角形） */
 function buildCourtyardStoneGeometry(): THREE.BufferGeometry {
   // 轮廓点：[radius, y, zone]  zone: 1=水池挑檐石栏, 2=隐藏洗墙灯槽, 3=花坛坡面植壤, 4=外围庭院石坪
   const profile: Array<[number, number, number]> = [
     [8.32, -0.38, 1],
     [8.46, -0.04, 1],
-    [8.42, 0.34, 1],
-    [8.72, 0.44, 1],
-    [8.98, 0.42, 2], // 一层内侧洗墙灯槽
+    [8.46, 0.22, 1],
+    [8.43, 0.24, 1],
+    [8.37, 0.26, 1],
+    [8.36, 0.30, 1],
+    [8.36, 0.38, 1],
+    [8.40, 0.42, 1],
+    [8.47, 0.43, 1],
+    [8.92, 0.43, 1],
+    [8.98, 0.41, 2],
     [9.06, 0.34, 3], // 一层花海内沿
     [11.78, 0.68, 3], // 一层花海外沿微抬坡面
     [11.88, 0.72, 1],
@@ -416,7 +330,7 @@ function buildCourtyardStoneGeometry(): THREE.BufferGeometry {
     [56.0, -0.24, 4],
   ];
 
-  const radialSegs = 96;
+  const radialSegs = 192;
   const positions: number[] = [];
   const normals: number[] = [];
   const zones: number[] = [];
@@ -466,7 +380,7 @@ function buildCourtyardStoneGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-// ── GLSL 着色器（模块级静态常量，全链路零 NaN/Inf 防护，保障 WebGL 着色器池跨曲目零重编译） ────────────────────────
+// 池水、石材与植物共用的着色器函数。
 
 const GLSL_NOISE = /* glsl */ `
 float safePow(float b, float e) {
@@ -510,7 +424,7 @@ float waterCausticNet(vec2 p, float t) {
 }
 `;
 
-// 1. 封面色调天穹、月华/晴空柔光区与远景花园散景穹顶
+// 1. 暮色云层与远处天光。
 const SKY_VERT = /* glsl */ `
 varying vec3 vDir;
 void main() {
@@ -526,59 +440,30 @@ uniform vec3 uSkyMid;
 uniform vec3 uSkyHorizon;
 uniform vec3 uMistGlow;
 uniform float uTime;
-uniform float uFlow;
-uniform float uCenterSurge;
-uniform float uSidechain;
 uniform float uCoverMood;
 varying vec3 vDir;
 ${GLSL_NOISE}
 void main() {
   vec3 d = safeNorm(vDir);
-  float elev = clamp(d.y, -0.15, 1.0);
-  float hMix1 = smoothstep(-0.04, 0.28, elev);
-  float hMix2 = smoothstep(0.20, 0.80, elev);
-  vec3 col = mix(uSkyHorizon, uSkyMid, hMix1);
-  col = mix(col, uSkyTop, hMix2);
-
-  // 庭院正前方高空柔和月华/云隙天光漫射亮区（为下方水池提供物理自洽的天光反射源）
-  vec3 skyLightDir = safeNorm(vec3(0.14, 0.42, -0.89));
-  float keyGlow = safePow(max(0.0, dot(d, skyLightDir)), 5.5);
-  col += mix(uMistGlow, vec3(0.96, 0.98, 1.0), 0.45) * keyGlow * (0.28 + 0.18 * uCoverMood);
-
-  // 随封面色流动的轻柔庭院流云与水雾霞光
-  float az = atan(d.x, -d.z);
-  vec2 cloudUv = vec2(az * 2.2 + uFlow * 0.035, elev * 3.8 - uFlow * 0.015);
-  float clouds = fbm3(cloudUv);
-  float cloudBand = smoothstep(0.02, 0.35, elev) * (1.0 - smoothstep(0.45, 0.90, elev));
-  col += mix(uSkyHorizon, uMistGlow, 0.45) * smoothstep(0.42, 0.85, clouds) * cloudBand * (0.22 + 0.16 * uCoverMood) * uSidechain;
-
-  // 喷泉中心冲天水柱激起的天际丁达尔水雾光晕
-  float centerGlow = exp(-abs(d.x) * 3.2) * exp(-max(0.0, elev - 0.10) * 3.6) * smoothstep(-0.08, 0.08, elev);
-  col += uMistGlow * centerGlow * (0.14 + 0.24 * uCenterSurge) * uSidechain;
-
-  // 远景柔焦花园树冠剪影与浪漫庭院水雾地平线
-  float treeHeight = 0.045 + 0.038 * fbm3(vec2(az * 4.5, 1.7)) + 0.018 * sin(az * 11.0);
-  float canopyMask = 1.0 - smoothstep(treeHeight - 0.028, treeHeight + 0.035, elev);
-  vec3 canopyShade = mix(uSkyTop * 0.52, uSkyMid * 0.72, 0.45);
-  col = mix(col, canopyShade, canopyMask * smoothstep(-0.08, 0.01, elev) * 0.62);
-
-  // 地平线空气透视柔光晨雾/暮霭
-  float horizonMist = exp(-safePow(max(0.0, elev + 0.01) / 0.085, 2.0));
-  col = mix(col, mix(uSkyHorizon, uMistGlow, 0.38), horizonMist * (0.32 + 0.14 * uCenterSurge));
-
-  // 远景庭院拱廊柔和散景灯火与高空微光星尘
-  float horizonBand = exp(-safePow(abs(elev - 0.026) / 0.034, 2.0));
-  float archLights = safePow(clamp(0.5 + 0.5 * cos(az * 20.0), 0.0, 1.0), 10.0) * (0.65 + 0.35 * sin(az * 7.0 + uTime * 0.8));
-  col += uMistGlow * horizonBand * archLights * max(0.0, 0.30 - 0.10 * uCoverMood) * uSidechain;
-
-  vec2 starGrid = vec2(az * 95.0, elev * 95.0);
-  float starCell = hash21(floor(starGrid));
-  if (starCell > 0.986 && elev > 0.12) {
-    float dist = length(fract(starGrid) - 0.5);
-    float twinkle = 0.65 + 0.35 * sin(uTime * 2.4 + starCell * 40.0);
-    col += uMistGlow * (1.0 - smoothstep(0.05, 0.34, dist)) * twinkle * max(0.0, 0.52 - 0.35 * uCoverMood);
-  }
-
+  float elev = max(0.0,d.y);
+  // 暮色天光留出暗部，让逆光水珠和林梢的轮廓可见。
+  vec3 horizon = mix(vec3(0.22,0.22,0.27), uSkyHorizon, 0.52);
+  vec3 mid = mix(vec3(0.026,0.052,0.102),uSkyMid,0.48);
+  vec3 top = mix(vec3(0.008,0.015,0.043),uSkyTop,0.42);
+  vec3 col = mix(horizon,mid,smoothstep(-0.08,0.30,elev));
+  col = mix(col,top,smoothstep(0.12,0.57,elev));
+  vec2 uv = d.xy * vec2(3.5,9.5) + vec2(d.z*1.8 + uTime*0.009,1.65);
+  float clouds = fbm3(uv + fbm3(uv*0.6));
+  float veil = smoothstep(0.31,0.88,clouds + 0.19*fbm3(uv*3.4));
+  col *= 0.56 + 0.35*veil;
+  vec3 sun = safeNorm(vec3(-0.48,0.14,-0.92));
+  float g = max(0.0,dot(d,sun));
+  col += mix(vec3(0.98,0.51,0.28),uMistGlow,0.35)
+       * (0.24*safePow(g,14.0) + 0.42*safePow(g,135.0)) * (0.35+0.65*veil);
+  col += mix(uMistGlow,vec3(0.84,0.82,0.88),0.45)*veil*exp(-elev*5.0)*0.16;
+  col *= 0.66 + 0.25*uCoverMood;
+  // 树干之间的林下阴影向远处雾色过渡，遮住庭院地面尽头。
+  col = mix(mix(top,mid,0.34)*0.32, col, smoothstep(0.0,0.095,elev));
   gl_FragColor = vec4(clamp(col, vec3(0.0), vec3(10.0)), 1.0);
 }
 `;
@@ -659,7 +544,8 @@ float chromaByAngle(float ang) {
 void main() {
   float r = length(vWorldPos.xz);
   float ang = atan(vWorldPos.z, vWorldPos.x);
-  float grain = fbm3(vWorldPos.xz * 2.4);
+  vec2 surface = vWorldPos.xz + vWorldPos.y * vec2(0.54,0.74);
+  float grain = fbm3(surface * 8.2) + 0.35*vnoise(surface * 95.0);
 
   vec3 N = safeNorm(vNormal);
   vec3 V = safeNorm(cameraPosition - vWorldPos);
@@ -667,7 +553,11 @@ void main() {
   float ndl = clamp(dot(N, L), 0.0, 1.0);
 
   vec3 baseCol = mix(uStoneDark, uStoneLight, 0.35 + 0.45 * clamp(N.y, 0.0, 1.0));
-  baseCol *= 0.88 + 0.24 * grain;
+  baseCol = mix(baseCol,vec3(0.15,0.14,0.13),0.42) * (0.38 + 0.76*grain);
+  float block = fract(ang * 48.0 / 6.2831853);
+  float joint = 1.0 - smoothstep(0.003,0.017,min(block,1.0-block));
+  baseCol *= (1.0 - 0.61*joint) * (0.78 + 0.28*hash21(vec2(floor(ang*48.0/6.2831853),1.3)));
+  baseCol *= 0.46 + 0.54*smoothstep(0.03,0.40,vWorldPos.y);
 
   // 紧邻水池的挑檐石栏（r < 8.85）带有水雾浸润的湿石镜面光泽，与水面反光自然呼应
   if (vZone < 1.5 && r < 8.95) {
@@ -688,13 +578,13 @@ void main() {
     float ringSeam = smoothstep(0.94, 0.995, cos(r * 5.2));
     float radSeam = smoothstep(0.96, 0.998, cos(ang * 24.0));
     baseCol *= 1.0 - 0.24 * max(ringSeam, radSeam);
-    float fadeOut = 1.0 - smoothstep(18.0, 48.0, r);
+    float fadeOut = 1.0 - 0.72*smoothstep(18.0, 48.0, r);
     baseCol *= fadeOut;
   }
 
   // 喷泉水光对石栏内壁的漫反射与水波焦散映照
   float poolLight = exp(-max(0.0, r - 8.4) * 0.36) * (0.35 + 0.65 * ndl);
-  baseCol += mix(vec3(0.88, 0.94, 1.0), uWaterGlow, 0.55) * poolLight * (0.14 + 0.16 * uKickPunch) * uSidechain;
+  baseCol += mix(vec3(0.88, 0.94, 1.0), uWaterGlow, 0.55) * poolLight * (0.028 + 0.025 * uKickPunch)*(0.42+grain) * uSidechain;
 
   // 隐藏式阶梯洗墙灯带（zone == 2）与 12 音阶径向嵌灯槽
   float coveMask = 1.0 - clamp(abs(vZone - 2.0), 0.0, 1.0);
@@ -702,12 +592,14 @@ void main() {
   float radialSlot = safePow(clamp(0.5 + 0.5 * cos(ang * 12.0), 0.0, 1.0), 18.0)
                    * smoothstep(8.5, 9.0, r) * (1.0 - smoothstep(15.6, 16.3, r));
   vec3 ledCol = mix(uWaterGlow, uPetalBright, 0.45);
-  baseCol += ledCol * coveMask * (0.48 + 0.50 * chromaVal + 0.40 * uKickPunch) * uSidechain;
-  baseCol += ledCol * radialSlot * (0.18 + 0.55 * chromaVal) * (1.0 - clamp(abs(vZone - 1.0), 0.0, 1.0));
+  baseCol += ledCol * coveMask * (0.06 + 0.06 * chromaVal + 0.06 * uKickPunch) * uSidechain;
+  float lamp = pow(max(0.0,0.5-0.5*cos(ang*24.0)),3.0);
+  baseCol += vec3(0.32,0.17,0.054)*lamp*exp(-abs(r-16.0)*0.76);
+  baseCol += ledCol * radialSlot * (0.025 + 0.14 * chromaVal) * (1.0 - clamp(abs(vZone - 1.0), 0.0, 1.0));
 
   // 底鼓向外扩散的多重环形流光波掠过双层石砌花坛（8 槽并发，新底鼓绝不截断旧光浪）
   float ringGlow = evalKickWaves(r, uKickWaves0, uKickWaves1, 1.0 / 0.85, 1.35);
-  baseCol += uPetalBright * ringGlow * 0.34;
+  baseCol += uPetalBright * ringGlow * 0.062;
 
   gl_FragColor = vec4(clamp(baseCol, vec3(0.0), vec3(10.0)), 1.0);
 }
@@ -800,11 +692,12 @@ vec2 evalPoolLiquidWaves(vec2 xz, float r, float flow) {
 void main() {
   vec2 xz = vWorldPos.xz;
   float r = length(xz);
-  float ang = atan(xz.y, xz.x);
 
   // 1. 构建真实三维液态水波梯度与法线（环境涌浪 + 水拱落水同心波包，纯靠法线高光与折射呈现，零粉笔白圈）
-  float waveActivity = 0.78 + 0.34 * uSectionEnergy;
+  float waveActivity = 0.43 + 0.18 * uSectionEnergy;
   vec2 grad = evalPoolLiquidWaves(xz, r, uFlow) * waveActivity;
+  vec2 chop = vec2(vnoise(xz * 9.0 + uTime * 1.6), vnoise(xz.yx * 13.0 - uTime * 2.2));
+  grad += (chop-0.5)*0.03;
   float splashFoam = 0.0;
   float waveCurvature = 0.0;
 
@@ -838,7 +731,7 @@ void main() {
       float waveSin = sin(phase);
       vec2 dir = dVec / max(dist, 1e-4);
       // 仅写入三维波面斜率，由真实光线反射与池底折射自然显现晶莹水环
-      grad += dir * (waveCos * rb.y * 0.022 * env);
+      grad += dir * (waveCos * rb.y * 0.011 * env);
       waveCurvature += waveSin * env;
     }
 
@@ -857,13 +750,13 @@ void main() {
   // 2. 清澈深水斯涅尔折射（Snell's Refraction + 微光学色散 + 双层流动水底焦散光网）
   vec3 refr = refract(-V, N, 0.75);
   float waterDepth = 0.62;
-  vec2 refrOffset = refr.xz * (waterDepth / max(0.26, -refr.y)) + grad * 0.85;
+  vec2 refrOffset = refr.xz * (waterDepth / max(0.26, -refr.y)) + grad * 0.32;
   vec2 floorXZ = xz + refrOffset;
   float rFloor = length(floorXZ);
 
   // 池底深翠/暗琉璃石底与流动水波焦散
   float floorDetail = fbm3(floorXZ * 1.6);
-  vec3 floorCol = uWaterDeep * (0.52 + 0.28 * floorDetail);
+  vec3 floorCol = uWaterDeep * (0.48 + 0.28 * floorDetail);
 
   if (rFloor < ${MEDALLION_RADIUS.toFixed(2)} + 0.26) {
     vec2 baseUv = vec2(
@@ -885,7 +778,7 @@ void main() {
 
     // 水波凹凸带来的池底明暗聚光感，并对浅亮封面自动做水深浸润衰减，杜绝池心泛白过曝并突显水面波光反光
     float crestFocus = 1.0 + clamp(waveCurvature * 0.24, -0.16, 0.26);
-    float coverWaterGain = mix(0.82, 0.48, uCoverMood) * (0.84 + 0.16 * uSidechain + 0.08 * uCenterSurge);
+    float coverWaterGain = mix(0.65, 0.40, uCoverMood) * (0.84 + 0.16 * uSidechain + 0.08 * uCenterSurge);
     vec3 medallionCol = coverTex * crestFocus * coverWaterGain;
     floorCol = mix(floorCol, medallionCol, innerMask);
     floorCol += mix(vec3(0.92, 0.96, 1.0), uPetalBright, 0.45) * ringBezel * (0.42 + 0.28 * uKickPunch);
@@ -899,8 +792,8 @@ void main() {
                  * (0.18 + 0.50 * cAngVal) * mix(1.0, 0.62, uCoverMood);
 
   vec3 crispAqua = mix(vec3(0.84, 0.93, 1.0), uWaterGlow, 0.42);
-  floorCol += crispAqua * caustics * (0.12 + 0.18 * uCenterSurge + 0.10 * cAngVal) * mix(1.0, 0.68, uCoverMood) * uSidechain;
-  floorCol += mix(uWaterGlow, crispAqua, 0.35) * (centerLamp * 0.36 + ringLamp * 0.30) * uSidechain;
+  floorCol += crispAqua * caustics * (0.042 + 0.052 * uCenterSurge + 0.04 * cAngVal) * mix(1.0, 0.68, uCoverMood) * uSidechain;
+  floorCol += mix(uWaterGlow, crispAqua, 0.35) * (centerLamp * 0.12 + ringLamp * 0.085) * uSidechain;
 
   // 比尔-朗伯定律（Beer-Lambert）清澈水体透射吸收：视角越倾斜水程越长，呈现深邃通透的液态层次
   float opticalPath = waterDepth / max(0.28, -refr.y);
@@ -908,7 +801,7 @@ void main() {
   float transmit = exp(-opticalPath * 0.32);
   vec3 underWater = mix(waterTint, floorCol, transmit);
 
-  // 3. 真实物理镜面反射（Analytical 3D Ray-Scene Water Reflection + 双瓣 GGX 液态波面反光）
+  // 3. 根据液面法线求天光与岸边倒影。
   vec3 R = reflect(-V, N);
   vec3 reflDir = safeNorm(vec3(R.x, max(0.025, R.y), R.z));
 
@@ -922,47 +815,34 @@ void main() {
   // 增强天空反射中的通透天光银辉，确保深暗封面下水面依然有清晰镜面反光对比
   vec3 skySheenCol = mix(vec3(0.76, 0.84, 0.96), mix(uMistGlow, vec3(1.0), 0.48), 0.62);
   float backSlope = clamp(-grad.y * 4.5 + length(grad) * 1.8, 0.0, 1.0);
-  reflSky = mix(reflSky, skySheenCol * (0.42 + 0.32 * uCoverMood + 0.18 * uCenterSurge), 0.28 + 0.36 * backSlope);
+  reflSky = mix(reflSky * 0.36, skySheenCol * 0.31, 0.11 + 0.67 * backSlope);
 
-  // 3b) 反射射线与上方池心冲天水柱簇的三维真实光线求交（被水波自然切分为晃动的晶莹长倒影！）
-  vec2 rHoriz = reflDir.xz;
-  float rHorizLen2 = max(dot(rHoriz, rHoriz), 1e-4);
-  float tClosest = max(0.0, -dot(xz, rHoriz) / rHorizLen2);
-  vec2 closestPt = xz + rHoriz * tClosest;
-  float distToCenterAxis = length(closestPt);
-  float hitCenterY = tClosest * reflDir.y;
-  float activeJetH = 2.4 + 5.6 * uCenterSurge;
-  float colHit = exp(-safePow(distToCenterAxis / (0.62 + 0.22 * hitCenterY), 2.0))
-               * smoothstep(-0.1, 0.35, hitCenterY)
-               * (1.0 - smoothstep(activeJetH * 0.65, activeJetH * 1.15, hitCenterY));
-  vec3 fountainCrystal = mix(vec3(0.95, 0.98, 1.0), uWaterGlow, 0.22);
-  vec3 reflFountain = fountainCrystal * colHit * (0.65 + 0.85 * uCenterSurge) * uSidechain;
-
-  // 3c) 反射射线与上方 24 道抛物线水拱及外圈 36 道水冠的三维平面求交倒影
-  float tArcPlane = 1.45 / max(0.10, reflDir.y);
-  vec2 arcHitXZ = xz + reflDir.xz * tArcPlane;
-  float arcHitR = length(arcHitXZ);
-  float arcHitAng = atan(arcHitXZ.y, arcHitXZ.x);
-  float arcSpokes = safePow(clamp(0.5 + 0.5 * cos(arcHitAng * 12.0 + grad.x * 8.0), 0.0, 1.0), 4.0);
-  float arcBand = exp(-safePow(abs(arcHitR - 4.5) / 1.85, 2.0)) * arcSpokes * (0.25 + 0.75 * uSectionEnergy);
-  float outerCrownRefl = exp(-safePow(abs(arcHitR - 7.55) / 0.55, 2.0))
-                       * (0.55 + 0.45 * cos(arcHitAng * 36.0)) * (0.30 + 0.60 * uSectionEnergy);
-  reflFountain += fountainCrystal * (arcBand * 0.48 + outerCrownRefl * 0.42) * uSidechain;
-
-  // 3d) 池边双层石砌花海与洗墙灯带的柔和近岸倒影
+  // 镜像水束由同一喷口的弹道单独投影到池面。
+  // 池边花坛和灯具的近岸倒影
   float tBankPlane = 0.85 / max(0.08, reflDir.y);
   vec2 bankHitXZ = xz + reflDir.xz * tBankPlane;
   float bankHitR = length(bankHitXZ);
   float bankMask = smoothstep(8.2, 9.6, bankHitR) * (1.0 - smoothstep(14.5, 18.0, bankHitR));
   vec3 bankReflCol = mix(uPetalPrimary, uPetalBright, 0.5 + 0.5 * sin(atan(bankHitXZ.y, bankHitXZ.x) * 7.0));
-  vec3 reflTotal = reflSky + reflFountain + bankReflCol * bankMask * 0.36 * uSidechain;
+  vec3 reflTotal = mix(reflSky, bankReflCol * 0.18, bankMask * 0.74);
+
+  // 反射射线与灯柱所在圆柱面相交。波面法线改变灯影的长度和左右偏移。
+  vec2 along = reflDir.xz / max(0.001,length(reflDir.xz));
+  float b = dot(xz,along);
+  float run = sqrt(max(0.0,b*b+15.99*15.99-r*r))-b;
+  vec2 hit = xz+along*run;
+  float height = run*reflDir.y / max(0.001,length(reflDir.xz));
+  float dLamp = abs(fract(atan(hit.y,hit.x)*24.0/6.2831853)-0.5);
+  float glint = exp(-dLamp*dLamp*280.0 - (height-2.35)*(height-2.35)*5.5);
+  float halo = exp(-dLamp*dLamp*37.0 - (height-2.35)*(height-2.35)*1.4);
+  reflTotal += vec3(1.0,0.53,0.21)*(glint*1.05 + halo*0.20);
 
   // 改良液态水体菲涅尔系数：正视清澈透出池底封面，斜视与波浪背面平滑涌现清亮镜面反光
   float schlick = safePow(1.0 - ndv, 4.2);
-  float fresnel = clamp(0.10 + 0.76 * schlick + 0.16 * backSlope, 0.08, 0.88);
+  float fresnel = clamp(0.052 + 0.86 * schlick + 0.07 * backSlope, 0.04, 0.94);
   vec3 col = mix(underWater, reflTotal, fresnel);
 
-  // 4. 关键光学灵魂：多光源 GGX 微表面镜面波光（确保平视与 crown 高俯视下水面均有极真实的晶莹高光反光！）
+  // 水面天光和近场灯光的镜面高光。
   // 光源 A：前方天际主霞光/月光（驱动平视与斜视波光大道）
   vec3 L_horizon = safeNorm(vec3(0.16, 0.40, -0.90));
   vec3 H_horizon = safeNorm(L_horizon + V);
@@ -983,7 +863,7 @@ void main() {
   // 仅在存在波面起伏与涟漪斜率时绽放灵动碎银波光，避免平水死白遮挡池底封面
   float waveSparkleGate = 0.32 + 0.68 * smoothstep(0.008, 0.055, length(grad));
   vec3 specTint = mix(vec3(0.96, 0.985, 1.0), uMistGlow, 0.22);
-  col += specTint * (min(specSharp, 3.2) * waveSparkleGate + min(specSilky, 0.85)) * (0.78 + 0.28 * uHatSparkle);
+  col += specTint * (min(specSharp, 1.2) * waveSparkleGate * 0.45 + min(specSilky*0.12, 0.12)) * (0.78 + 0.28 * uHatSparkle);
 
   // 水拱落点中心瞬时清透水花微沫
   if (splashFoam > 0.002) {
@@ -1043,7 +923,7 @@ void main() {
 
   vec3 lp = position;
   if (aPetal.z < 1.5) {
-    float openAmt = 0.08 * uSectionEnergy + 0.14 * waveBloom + 0.04 * uKickPunch;
+    float openAmt = 0.03 * uSectionEnergy + 0.06 * waveBloom + 0.015 * uKickPunch;
     lp.xz *= 1.0 + openAmt * aPetal.y;
     lp.y -= openAmt * 0.04 * aPetal.y * aPetal.y;
   }
@@ -1054,7 +934,10 @@ void main() {
   vec3 rp = vec3(lp.x * cy - lp.z * sy, lp.y, lp.x * sy + lp.z * cy);
   vec3 rn = vec3(normal.x * cy - normal.z * sy, normal.y, normal.x * sy + normal.z * cy);
 
-  float breeze = 0.045 + 0.035 * uSectionEnergy;
+  float tilt = 0.54 * sin(aInstStyle.z + 1.2);
+  rp.xy = mat2(cos(tilt),sin(tilt),-sin(tilt),cos(tilt)) * rp.xy;
+  rn.xy = mat2(cos(tilt),sin(tilt),-sin(tilt),cos(tilt)) * rn.xy;
+  float breeze = 0.021 + 0.016 * uSectionEnergy;
   float sx = sin(uTime * 1.45 + aInstStyle.z + aInstPos.x * 0.35) * breeze * (0.35 + rp.y * 2.5);
   float sz = cos(uTime * 1.22 + aInstStyle.z * 1.3 + aInstPos.z * 0.35) * breeze * (0.35 + rp.y * 2.5);
 
@@ -1118,18 +1001,18 @@ void main() {
 
   vec3 col;
   if (layer > 1.5) {
-    col = mix(uPetalBright, vec3(1.0, 0.94, 0.76), 0.48) * (1.10 + 0.40 * uSectionEnergy + 0.48 * waveGlow);
+    col = mix(uPetalBright, vec3(1.0, 0.94, 0.76), 0.48) * (0.38 + 0.12 * uSectionEnergy + 0.16 * waveGlow);
   } else {
     vec3 speciesCol = vColorSeed.x < 0.56
       ? mix(uPetalPrimary, uPetalAccent, vColorSeed.x / 0.56)
       : mix(uPetalAccent, uPetalBright, (vColorSeed.x - 0.56) / 0.44);
-    float bloomVar = 0.84 + 0.30 * fract(vColorSeed.x * 13.7 + vColorSeed.y * 5.3);
+    float bloomVar = 0.51 + 0.61 * fract(vColorSeed.x * 13.7 + vColorSeed.y * 5.3);
 
     float cupAo = 0.36 + 0.64 * smoothstep(0.02, 0.68, v);
     float edgeSoft = smoothstep(0.55, 0.98, abs(u));
     float vein = 0.92 + 0.08 * cos(u * 18.0);
     vec3 baseRoot = mix(uCoverDeep * 0.72, speciesCol, 0.32 + 0.14 * layer);
-    vec3 tipCol = mix(speciesCol, uPetalBright, 0.42 + 0.24 * layer + 0.18 * edgeSoft);
+    vec3 tipCol = mix(speciesCol, uPetalBright, 0.15 + 0.19 * layer + 0.17 * edgeSoft);
     col = mix(baseRoot, tipCol, smoothstep(0.10, 0.92, v)) * vein * cupAo * bloomVar;
 
     float ndl = clamp(dot(N, L), 0.0, 1.0);
@@ -1137,16 +1020,15 @@ void main() {
     float rim = safePow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 2.5) * smoothstep(0.15, 0.85, v);
     float fountainFalloff = exp(-max(0.0, r - 8.6) * 0.16);
 
-    float lightGain = 0.48 + 0.46 * ndl + 0.42 * backTrans * fountainFalloff;
+    float lightGain = 0.19 + 0.40 * ndl + 0.36 * backTrans * fountainFalloff;
     col *= lightGain * uSidechain;
-    col += mix(speciesCol, uPetalBright, 0.65) * (rim * 0.24 + backTrans * 0.18 * fountainFalloff + waveGlow * 0.42);
-
-    if (uHatSparkle > 0.04 && v > 0.68) {
-      float dew = hash21(floor(vWorldPos.xz * 28.0));
-      if (dew > 0.94) col += vec3(0.92, 0.96, 1.0) * uHatSparkle * 0.48;
-    }
+    col += mix(speciesCol, uPetalBright, 0.48) * (rim * 0.09 + backTrans * 0.09 * fountainFalloff + waveGlow * 0.16);
   }
-
+  float sector = atan(vWorldPos.z,vWorldPos.x);
+  float lamp = pow(max(0.0,0.5-0.5*cos(24.0*sector)),3.0)*exp(-abs(16.0-r)*0.76);
+  col = mix(col,mix(uCoverDeep*0.24,vec3(0.42,0.23,0.15),0.62),0.6*lamp);
+  col *= 0.50 + 0.70 * fbm3(vWorldPos.xz * 3.7);
+  col *= 0.81 + 0.19*smoothstep(2.0,9.0,length(cameraPosition-vWorldPos));
   gl_FragColor = vec4(clamp(col, vec3(0.0), vec3(10.0)), 1.0);
 }
 `;
@@ -1197,313 +1079,13 @@ void main() {
   float poolReach = exp(-max(0.0, r - 8.6) * 0.18);
 
   vec3 col = mix(uFoliageDeep, uFoliageRim, smoothstep(0.05, 0.92, vUv.y));
-  col *= (0.48 + 0.52 * ndl) * uSidechain;
-  col += mix(uFoliageRim, uWaterGlow, 0.45) * rim * 0.22 * poolReach;
+  col *= (0.31 + 0.45 * ndl) * uSidechain * (0.58 + 0.66 * vnoise(vWorldPos.xz*6.0));
+  col += mix(uFoliageRim, uWaterGlow, 0.45) * rim * 0.085 * poolReach;
   gl_FragColor = vec4(clamp(col, vec3(0.0), vec3(8.0)), 1.0);
 }
 `;
 
-// 6. 池心多层皇冠清澈水柱簇着色器（细密高速液丝 + 清透折射水色 + 顶端瑞利微水珠剥离）
-const JET_VERT = /* glsl */ `
-attribute vec4 aNozzle;  // x, z, radiusScale, indexNorm(0..1)
-attribute vec4 aJetDyn;  // x: height, y: tiltOut, z: glowIntensity, w: phaseSeed
-uniform float uTime;
-varying vec2 vUv;
-varying float vGlow;
-varying float vSeed;
-varying float vHeightNorm;
-
-void main() {
-  vUv = uv;
-  vGlow = aJetDyn.z;
-  vSeed = aJetDyn.w;
-  float h = max(0.30, aJetDyn.x);
-  vHeightNorm = clamp(h / 8.5, 0.08, 1.0);
-
-  vec3 lp = position;
-  lp.xz *= aNozzle.z;
-  lp.y *= h;
-
-  // 护卫副水柱沿径向优雅向外舒展弯曲，顶端呈自然抛物线微垂
-  float rNoz = length(aNozzle.xy);
-  vec2 radDir = rNoz > 0.04 ? aNozzle.xy / rNoz : vec2(0.0);
-  float flare = aJetDyn.y * (0.45 * uv.y + 0.55 * uv.y * uv.y) * h * 0.24;
-  vec3 wp = vec3(aNozzle.x + radDir.x * flare, lp.y - 0.02, aNozzle.y + radDir.y * flare) + vec3(lp.x, 0.0, lp.z);
-
-  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
-}
-`;
-
-const JET_FRAG = /* glsl */ `
-uniform vec3 uWaterGlow;
-uniform vec3 uPetalBright;
-uniform vec3 uFoamWhite;
-uniform float uTime;
-uniform float uHatSparkle;
-uniform float uSidechain;
-varying vec2 vUv;
-varying float vGlow;
-varying float vSeed;
-varying float vHeightNorm;
-${GLSL_NOISE}
-
-void main() {
-  float signedX = vUv.x * 2.0 - 1.0;
-  float across = abs(signedX);
-  float v = vUv.y;
-
-  // 1. 高速向上蹿升的细密液态水丝场（18~32 股清晰可辨的纤细水线，拒绝糊成一团白雾）
-  float speed = 9.5 + 3.5 * vHeightNorm;
-  vec2 fineUv1 = vec2(vUv.x * 16.0 + vSeed * 11.3, v * (7.5 + 5.5 * vHeightNorm) - uTime * speed);
-  vec2 fineUv2 = vec2(vUv.x * 30.0 - vSeed * 7.7, v * 15.0 - uTime * (speed * 1.32));
-  float s1 = vnoise(fineUv1);
-  float s2 = vnoise(fineUv2);
-
-  // 提取锐利纤细的高速液丝（Liquid Strands）与中后段断裂的晶莹小水珠（Micro-Droplets）
-  float strandPattern = smoothstep(0.38, 0.88, 0.56 * s1 + 0.44 * s2);
-  vec2 dropGrid = vec2(vUv.x * 24.0 + vSeed * 19.0, v * 34.0 - uTime * (speed * 1.18));
-  vec2 dropId = floor(dropGrid);
-  vec2 dropF = fract(dropGrid) - 0.5;
-  float dropRnd = hash21(dropId);
-  float droplet = step(0.56, dropRnd) * (1.0 - smoothstep(0.08, 0.36, length(dropF * vec2(1.1, 0.75))));
-
-  // 2. 流体物理分段轮廓：底部喷口层流晶莹凝练，向上逐渐拉丝并散落为细碎水珠冠
-  float taperWidth = mix(0.46, 0.96, smoothstep(0.0, 0.85, v));
-  float normR = across / max(taperWidth, 0.1);
-  if (normR > 1.02) discard;
-
-  float radialEnvelope = 1.0 - smoothstep(0.28, 1.0, normR);
-  float topFeather = 1.0 - smoothstep(0.68 + 0.22 * s1, 0.995, v);
-  float baseEntry = smoothstep(0.0, 0.035, v);
-
-  // 核心高速水脊线 + 细密水丝 + 顶部飞散微水珠，间隙保持通透清澈！
-  float laminarCore = exp(-normR * normR * 9.5) * (1.0 - 0.45 * v);
-  float breakupMix = smoothstep(0.22, 0.78, v);
-  float detailStructure = mix(
-    0.35 + 0.65 * strandPattern,
-    0.55 * strandPattern + 0.85 * droplet,
-    breakupMix
-  );
-
-  float alpha = radialEnvelope * topFeather * baseEntry * clamp(laminarCore * 0.72 + detailStructure * 0.58, 0.0, 1.0);
-  if (alpha < 0.015) discard;
-
-  // 3. 清澈水体光学着色：纯净冰白镜面高光为主，仅喷口基座微染清透水下灯光，绝不浑浊发粉！
-  vec3 crystalWhite = mix(vec3(0.96, 0.985, 1.0), uFoamWhite, 0.24);
-  vec3 clearAqua = mix(vec3(0.80, 0.90, 1.0), uWaterGlow, 0.38);
-  float baseUplight = exp(-v * 4.2); // 仅底部 25% 折射池底封面色水下灯
-  vec3 bodyTint = mix(clearAqua, mix(uWaterGlow, uPetalBright, 0.35), baseUplight * 0.72);
-
-  // 镜面折射亮丝（水束两侧菲涅尔亮边 + 中心纯白水芯 + 水珠闪点）
-  float fresnelRim = exp(-safePow(abs(normR - 0.56) / 0.18, 2.0)) * strandPattern;
-  float specHighlight = clamp(laminarCore * 0.85 + strandPattern * 0.52 + droplet * 0.90 + fresnelRim * 0.45, 0.0, 1.0);
-  vec3 col = mix(bodyTint * 0.88, crystalWhite, smoothstep(0.18, 0.82, specHighlight));
-
-  float hdrGain = (0.72 + 0.68 * vGlow + 0.55 * specHighlight) * (0.86 + 0.18 * uSidechain);
-  if (uHatSparkle > 0.03) {
-    hdrGain += droplet * uHatSparkle * 0.85;
-  }
-
-  // 控制透明叠加上限（保持水流清澈透景，不糊成死白块）
-  float outAlpha = clamp(alpha * (0.42 + 0.34 * specHighlight) * (0.75 + 0.25 * vGlow), 0.0, 0.78);
-  gl_FragColor = vec4(clamp(col * hdrGain, vec3(0.0), vec3(10.0)), outAlpha);
-}
-`;
-
-// 7. 抛物线水晶水束着色器（统一驱动中圈 24 道交织音阶水拱 + 外圈 36 道向心水晶水冠，共 60 道纤细清澈水弧）
-const ARC_VERT = /* glsl */ `
-attribute vec4 aArcGeom;  // x: rStart, y: rEnd, z: thetaStart, w: thetaEnd
-attribute vec4 aArcState; // x: apexHeight, y: baseFlowLevel, z: pulsePos(-1..1.3), w: pulseAmp (负值标记外圈纤巧水冠)
-uniform float uTime;
-varying vec2 vUv;
-varying float vFlowLevel;
-varying float vPulse;
-varying float vSeed;
-varying float vIsOuterCrown;
-
-vec3 evalParabola(float s, float r0, float r1, float a0, float a1, float hMax) {
-  float r = mix(r0, r1, s);
-  float a = mix(a0, a1, s);
-  float y = 4.0 * hMax * s * (1.0 - s) - 0.015;
-  return vec3(cos(a) * r, y, sin(a) * r);
-}
-
-void main() {
-  float s = uv.y;
-  float side = position.x; // -1 或 +1
-  vUv = uv;
-  vFlowLevel = aArcState.y;
-  vSeed = fract(aArcGeom.z * 0.731 + aArcGeom.x * 0.17);
-
-  // aArcState.w < 0 用于标记外圈 36 道纤巧向心水冠（喷射到抛物线前 72% 自然垂落散成微水珠，如盛开水晶莲瓣）
-  float isOuter = aArcState.w < -0.5 ? 1.0 : 0.0;
-  vIsOuterCrown = isOuter;
-  float sEff = isOuter > 0.5 ? s * 0.76 : s;
-
-  float pPos = aArcState.z;
-  float rawAmp = max(0.0, aArcState.w);
-  float pEnv = (isOuter < 0.5 && pPos >= -0.25 && pPos <= 1.25)
-    ? exp(-((s - pPos) * (s - pPos)) / 0.022) * rawAmp
-    : 0.0;
-  vPulse = pEnv;
-
-  float hMax = max(0.32, aArcState.x * (1.0 + 0.16 * pEnv));
-  vec3 center = evalParabola(sEff, aArcGeom.x, aArcGeom.y, aArcGeom.z, aArcGeom.w, hMax);
-  vec3 ahead = evalParabola(min(1.0, sEff + 0.018), aArcGeom.x, aArcGeom.y, aArcGeom.z, aArcGeom.w, hMax);
-  vec3 behind = evalParabola(max(0.0, sEff - 0.018), aArcGeom.x, aArcGeom.y, aArcGeom.z, aArcGeom.w, hMax);
-  vec3 diff = ahead - behind;
-  float dl = length(diff);
-  vec3 tangent = dl > 1e-5 ? diff / dl : vec3(0.0, 1.0, 0.0);
-
-  vec3 toCam = cameraPosition - center;
-  float tcl = length(toCam);
-  toCam = tcl > 1e-5 ? toCam / tcl : vec3(0.0, 0.0, 1.0);
-  vec3 right = cross(tangent, toCam);
-  float rl = length(right);
-  right = rl > 1e-4 ? right / rl : vec3(1.0, 0.0, 0.0);
-
-  // 凝练纤细且柔顺抗锯齿的水晶水束宽度：内含玻璃折射细芯，外裹微透明水膜柔边
-  float baseW = isOuter > 0.5
-    ? (0.032 + 0.028 * sin(s * 3.14159265)) * (0.76 + 0.34 * vFlowLevel)
-    : (0.042 + 0.038 * sin(s * 3.14159265) + 0.036 * pEnv) * (0.72 + 0.38 * clamp(vFlowLevel + pEnv, 0.0, 1.2));
-
-  vec3 wp = center + right * (side * baseW);
-  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
-}
-`;
-
-const ARC_FRAG = /* glsl */ `
-uniform vec3 uWaterGlow;
-uniform vec3 uPetalBright;
-uniform vec3 uFoamWhite;
-uniform float uTime;
-uniform float uHatSparkle;
-uniform float uSidechain;
-varying vec2 vUv;
-varying float vFlowLevel;
-varying float vPulse;
-varying float vSeed;
-varying float vIsOuterCrown;
-${GLSL_NOISE}
-
-void main() {
-  float across = abs(vUv.x * 2.0 - 1.0);
-  if (across > 0.99) discard;
-  float s = vUv.y;
-
-  // 1. 高速层流液丝与屏幕空间抗锯齿瑞利（Rayleigh-Plateau）圆润液滴串
-  float flowRate = vIsOuterCrown > 0.5 ? 6.4 : 5.8;
-  vec2 filamentUv = vec2(vUv.x * 7.5 + vSeed * 13.0, s * 13.5 - uTime * flowRate);
-  float filament = 0.60 * vnoise(filamentUv) + 0.40 * vnoise(filamentUv * 2.1 + vec2(4.7, -uTime * 2.8));
-  float crispStrands = smoothstep(0.32, 0.84, filament);
-
-  // 连续平滑的瑞利波包液珠串 + fwidth 距离自适应抗锯齿（近景颗颗晶莹水滴，远景丝滑清亮水线零锯齿）
-  float beadCoord = s * 28.0 - uTime * (flowRate * 1.32) + vSeed * 31.0;
-  float fw = fwidth(beadCoord);
-  float aaFade = 1.0 - smoothstep(0.28, 0.85, fw);
-  float waveBead1 = 0.5 + 0.5 * sin(beadCoord * 6.2831853 + filament * 2.6);
-  float waveBead2 = 0.5 + 0.5 * sin(beadCoord * 3.71 - uTime * 3.4 + vSeed * 11.0);
-  float radialDrop = exp(-across * across * 6.5);
-  float rawBead = smoothstep(0.46, 0.92, waveBead1 * (0.55 + 0.45 * waveBead2)) * radialDrop;
-  float bead = mix(0.42 * radialDrop, rawBead, aaFade);
-
-  // 2. 初段清透玻璃层流管（柔滑菲涅尔双折射亮边 + 纯白高光银芯） -> 中后段柔顺拉丝液珠链
-  float glassCore = exp(-across * across * 14.0);
-  float glassRim = exp(-safePow(abs(across - 0.56) / 0.18, 2.0));
-  float laminarGlass = clamp(glassCore * 0.90 + glassRim * 0.62 + 0.22 * (1.0 - across), 0.0, 1.0);
-
-  float breakup = vIsOuterCrown > 0.5
-    ? smoothstep(0.26, 0.84, s)
-    : smoothstep(0.32, 0.82, s);
-  float liquidDetail = mix(laminarGlass, 0.54 * crispStrands + 0.78 * bead + 0.42 * glassCore, breakup);
-
-  float radialSoft = 1.0 - smoothstep(0.56, 0.99, across);
-  float endFade = vIsOuterCrown > 0.5
-    ? smoothstep(0.0, 0.045, s) * (1.0 - smoothstep(0.66, 0.99, s))
-    : smoothstep(0.0, 0.045, s) * (1.0 - smoothstep(0.92, 1.0, s));
-
-  float activity = clamp(vFlowLevel * 0.90 + vPulse * 1.22, 0.0, 1.4);
-  float alpha = radialSoft * endFade * liquidDetail * activity;
-  if (alpha < 0.012) discard;
-
-  // 3. 清澈透明水晶着色：剔除乳白粉雾，仅喷口微带封面折射光，水拱通体冰清晶亮
-  vec3 crystalWhite = mix(vec3(0.97, 0.99, 1.0), uFoamWhite, 0.18);
-  vec3 nozzleTint = mix(vec3(0.82, 0.91, 1.0), mix(uWaterGlow, uPetalBright, 0.32), exp(-s * 4.5) * 0.72);
-  float specMask = clamp(glassCore * 0.85 + glassRim * 0.45 + bead * 0.88 + vPulse * 0.45, 0.0, 1.0);
-  vec3 col = mix(nozzleTint, crystalWhite, smoothstep(0.14, 0.74, specMask));
-
-  float gain = (0.76 + 1.02 * vPulse + 0.42 * vFlowLevel + 0.50 * specMask) * (0.88 + 0.18 * uSidechain);
-  if (uHatSparkle > 0.03) {
-    gain += bead * uHatSparkle * 0.75;
-  }
-
-  float outAlpha = clamp(alpha * (0.48 + 0.34 * specMask), 0.0, 0.80);
-  gl_FragColor = vec4(clamp(col * gain, vec3(0.0), vec3(10.0)), outAlpha);
-}
-`;
-
-// 8. 细腻晶莹微水珠飞沫粒子着色器（5200 颗锐利微水滴，杜绝近景糊脸大雾球，尽显清澈水珠颗粒感）
-const SPRAY_VERT = /* glsl */ `
-attribute vec4 aSpraySeed; // x: baseRadius, y: angle, z: speedScale, w: phaseOffset
-uniform float uTime;
-uniform float uCenterSurge;
-uniform float uSectionEnergy;
-uniform float uPixelRatio;
-varying float vLife;
-varying float vSpark;
-
-void main() {
-  float rate = 0.68 + 0.42 * aSpraySeed.z;
-  float life = fract(uTime * rate + aSpraySeed.w);
-  vLife = life;
-  vSpark = fract(aSpraySeed.w * 37.3);
-
-  float energyScale = 0.40 + 0.76 * max(uSectionEnergy, uCenterSurge);
-  bool isOuter = aSpraySeed.x > 7.1;
-  float dirSign = isOuter ? -1.0 : 1.0; // 外圈水冠微水珠向池内抛洒，池心与水拱微水珠自然散落
-  float angle = aSpraySeed.y + uTime * (isOuter ? 0.05 : 0.10);
-  float outVel = (0.45 + 1.45 * aSpraySeed.z) * (0.55 + 0.50 * energyScale) * dirSign;
-  float upVel = (isOuter ? (1.8 + 2.4 * aSpraySeed.z) : (3.0 + 4.8 * aSpraySeed.z)) * energyScale;
-
-  float r = max(0.08, aSpraySeed.x + outVel * life);
-  float y = max(0.02, upVel * life - 4.9 * life * life);
-  vec3 wp = vec3(cos(angle) * r, y, sin(angle) * r);
-
-  vec4 mv = viewMatrix * vec4(wp, 1.0);
-  float dist = max(1.8, -mv.z);
-  // 精细微水珠尺寸（1.2px ~ 5.5px），颗颗晶莹分明，绝不化作浑浊大白团
-  float dropletPx = (14.0 + 10.0 * aSpraySeed.z) / dist;
-  gl_PointSize = clamp(dropletPx * uPixelRatio, 1.15, 5.8);
-  gl_Position = projectionMatrix * mv;
-}
-`;
-
-const SPRAY_FRAG = /* glsl */ `
-uniform vec3 uWaterGlow;
-uniform vec3 uFoamWhite;
-uniform float uHatSparkle;
-uniform float uSidechain;
-varying float vLife;
-varying float vSpark;
-${GLSL_NOISE}
-
-void main() {
-  vec2 d = gl_PointCoord - 0.5;
-  float r2 = dot(d, d) * 4.0;
-  if (r2 >= 1.0) discard;
-  // 真实球形微水滴光学特征：边缘清透微折射 + 偏心镜面纯白星点高光核
-  float specDot = exp(-dot(d - vec2(-0.12, -0.12), d - vec2(-0.12, -0.12)) * 28.0);
-  float rim = safePow(max(1.0 - r2, 0.0), 1.6);
-  float env = sin(vLife * 3.14159265);
-  float spark = vSpark > 0.68 ? (1.0 + uHatSparkle * 1.45) : 1.0;
-
-  vec3 dropletCol = mix(mix(vec3(0.84, 0.93, 1.0), uWaterGlow, 0.30), vec3(1.0), 0.55 + 0.45 * specDot);
-  vec3 outCol = dropletCol * spark * uSidechain * (0.28 * rim + 0.82 * specDot) * env;
-  gl_FragColor = vec4(clamp(outCol, vec3(0.0), vec3(6.0)), 1.0);
-}
-`;
-
-// 9. 随喷泉气流盘旋上升的飘飞花瓣着色器（纯时间函数）
+// 沿微风缓慢落下的花瓣。
 const PETAL_DRIFT_VERT = /* glsl */ `
 attribute vec4 aDriftSeed; // x: baseRadius, y: baseAngle, z: heightSpan, w: phase
 uniform float uTime;
@@ -1516,18 +1098,18 @@ void main() {
   vUv = uv;
   vTint = fract(aDriftSeed.w * 19.7);
 
-  float cycle = fract(uTime * (0.065 + 0.035 * uSectionEnergy) + aDriftSeed.w);
+  float cycle = fract(uTime * (0.073 + 0.036 * vTint) + aDriftSeed.w);
   vFade = sin(cycle * 3.14159265) * (0.35 + 0.65 * uSectionEnergy);
 
-  float ang = aDriftSeed.y + cycle * 2.4 + 0.25 * sin(uTime * 0.7 + aDriftSeed.w * 12.0);
+  float ang = aDriftSeed.y + cycle * 0.43 + 0.06 * sin(uTime * 0.7 + aDriftSeed.w * 12.0);
   float rad = mix(aDriftSeed.x, aDriftSeed.x * 0.68, cycle) + 0.45 * sin(uTime * 0.9 + aDriftSeed.w * 8.0);
-  float y = 0.65 + cycle * aDriftSeed.z + 0.18 * sin(uTime * 1.6 + aDriftSeed.w * 20.0);
+  float y = 0.62 + (1.0 - cycle) * aDriftSeed.z * 0.64 + 0.18 * sin(uTime * 1.6 + aDriftSeed.w * 20.0);
 
   float rx = uTime * 1.8 + aDriftSeed.w * 30.0;
   float rz = uTime * 1.3 + aDriftSeed.w * 17.0;
   float cx = cos(rx), sx = sin(rx);
   float cz = cos(rz), sz = sin(rz);
-  vec3 p = position * (0.85 + 0.55 * vTint);
+  vec3 p = position * (0.50 + 0.35 * vTint);
   p = vec3(p.x, p.y * cx - p.z * sx, p.y * sx + p.z * cx);
   p = vec3(p.x * cz - p.y * sz, p.x * sz + p.y * cz, p.z);
 
@@ -1570,8 +1152,7 @@ export class FountainScene implements MvScene {
   private readonly rig: LyricRig;
   private readonly soft: boolean;
 
-  private readonly arcEvents: ArcLaunchEvent[];
-  private readonly arcTimes: Float64Array;
+  private readonly water: FountainWater;
   private readonly ripples: SplashRippleEvent[];
   private readonly rippleTimes: Float64Array;
   private readonly kickWaveTimes: Float64Array;
@@ -1581,15 +1162,9 @@ export class FountainScene implements MvScene {
 
   private readonly rawKickTimes: Float64Array;
   private readonly rawKickVals: Float64Array;
-  private readonly rawSnareTimes: Float64Array;
-  private readonly rawSnareVals: Float64Array;
   private readonly rawHatTimes: Float64Array;
   private readonly rawHatVals: Float64Array;
   private readonly chromaBuf = new Float32Array(12);
-
-  // 动态更新的 GPU 实例属性缓冲
-  private readonly crownJetDynAttr: THREE.InstancedBufferAttribute;
-  private readonly arcStateAttr: THREE.InstancedBufferAttribute;
 
   readonly uniforms: Record<string, THREE.IUniform>;
 
@@ -1628,7 +1203,7 @@ export class FountainScene implements MvScene {
     const petalAccent = tone.mono ? linearVec3FromHsl(280, 0.50, 0.65) : mkLin(tone.bright, 0.54, 0.72, 0.58, 0.92, analogousShift);
 
     const leafHueDelta = ((tone.deepHue - 142 + 540) % 360) - 180;
-    const leafHue = tone.mono ? 145 : (142 + leafHueDelta * 0.24 + 360) % 360;
+    const leafHue = tone.mono ? 145 : (142 + leafHueDelta * 0.085 + 360) % 360;
     const foliageDeep = linearVec3FromHsl(leafHue, 0.42, lerp(0.11, 0.22, coverMood));
     const foliageRim = linearVec3FromHsl((leafHue - 10 + 360) % 360, 0.48, lerp(0.28, 0.46, coverMood));
 
@@ -1639,8 +1214,6 @@ export class FountainScene implements MvScene {
 
     // 2. 预构建确定性音乐事件
     const ev = buildFountainEvents(music, seed);
-    this.arcEvents = ev.arcEvents;
-    this.arcTimes = ev.arcTimes;
     this.ripples = ev.ripples;
     this.rippleTimes = ev.rippleTimes;
     this.kickWaveTimes = ev.kickWaveTimes;
@@ -1648,10 +1221,6 @@ export class FountainScene implements MvScene {
     const kicks = music.a.hits.kick ?? [];
     this.rawKickTimes = Float64Array.from(kicks, h => h[0]);
     this.rawKickVals = Float64Array.from(kicks, h => h[1]);
-
-    const snares = music.a.hits.snare ?? [];
-    this.rawSnareTimes = Float64Array.from(snares, h => h[0]);
-    this.rawSnareVals = Float64Array.from(snares, h => h[1]);
 
     const hats = music.a.hits.hat ?? [];
     this.rawHatTimes = Float64Array.from(hats, h => h[0]);
@@ -1671,7 +1240,7 @@ export class FountainScene implements MvScene {
       uSectionEnergy: { value: 0.5 },
       uSidechain: { value: 1.0 },
       uCoverMood: { value: coverMood },
-      uPixelRatio: { value: 1.5 },
+      uViewHeight: { value: 720 },
       uSkyTop: { value: skyTop },
       uSkyMid: { value: skyMid },
       uSkyHorizon: { value: skyHorizon },
@@ -1708,6 +1277,7 @@ export class FountainScene implements MvScene {
     skyMesh.frustumCulled = false;
     skyMesh.renderOrder = -20;
     this.scene.add(skyMesh);
+    addGarden(this.scene, this.uniforms, seed, GLSL_NOISE);
 
     // 4. 双层环形石砌花坛与庭院基座
     const stoneGeo = buildCourtyardStoneGeometry();
@@ -1785,15 +1355,16 @@ export class FountainScene implements MvScene {
       const u = random();
       const r = tier === 0 ? lerp(9.16, 11.68, Math.pow(u, 0.58)) : lerp(12.42, 15.68, Math.pow(u, 0.58));
       const theta = i * 2.39996323 + (random() - 0.5) * 0.12;
-      const y = bedHeightAt(r, tier) + 0.05 + 0.07 * random();
+      const patch = Math.sin(theta * 13 + r * 2.4) * Math.cos(theta * 6 - r * 2.6);
+      const y = bedHeightAt(r, tier) + 0.115 + 0.083 * random() + 0.065 * patch;
       // 让同片小花丛的品种色彩自然成簇过渡，同时混入闪烁亮瓣
-      const patchColor = 0.5 + 0.5 * Math.sin(theta * 5.0 + (tier === 0 ? 0.0 : 1.7) + r * 0.6);
+      const patchColor = 0.50 + 0.32 * Math.sin(theta * 9.0 + (tier === 0 ? 0.0 : 1.7) + r * 1.2) + 0.30 * patch;
       const colorMix = clamp01(patchColor * 0.72 + random() * 0.28);
 
       flwPos[i * 4] = Math.cos(theta) * r;
       flwPos[i * 4 + 1] = y;
       flwPos[i * 4 + 2] = Math.sin(theta) * r;
-      flwPos[i * 4 + 3] = (tier === 0 ? 0.92 : 1.08) * (0.76 + 0.52 * random());
+      flwPos[i * 4 + 3] = (tier === 0 ? 0.72 : 0.82) * (0.54 + 0.78 * random() + patch * 0.16);
 
       flwStyle[i * 4] = random() * Math.PI * 2;
       flwStyle[i * 4 + 1] = colorMix;
@@ -1817,119 +1388,10 @@ export class FountainScene implements MvScene {
     flowerMesh.renderOrder = 3;
     this.scene.add(flowerMesh);
 
-    // 7a. 喷泉第一阶：池心三层水晶皇冠液丝水柱簇（中心主晶柱 1 + 内冠修长水柱 6 + 外护冠纤细水柱 12 = 19 道清澈水柱）
-    const crownCount = 19;
-    const crownGeo = buildWaterColumnGeometry();
-    const crownNozzles = new Float32Array(crownCount * 4);
-    const crownDyn = new Float32Array(crownCount * 4);
-    crownNozzles.set([0, 0, 1.12, 0], 0);
-    for (let k = 0; k < 6; k++) {
-      const a = (k / 6) * Math.PI * 2;
-      crownNozzles.set([Math.cos(a) * 0.78, Math.sin(a) * 0.78, 0.66, (k + 1) / 19], (k + 1) * 4);
-    }
-    for (let k = 0; k < 12; k++) {
-      const a = (k / 12) * Math.PI * 2 + Math.PI / 12;
-      crownNozzles.set([Math.cos(a) * 1.54, Math.sin(a) * 1.54, 0.45, (k + 7) / 19], (k + 7) * 4);
-    }
-    crownGeo.setAttribute('aNozzle', new THREE.InstancedBufferAttribute(crownNozzles, 4));
-    this.crownJetDynAttr = new THREE.InstancedBufferAttribute(crownDyn, 4);
-    this.crownJetDynAttr.setUsage(THREE.DynamicDrawUsage);
-    crownGeo.setAttribute('aJetDyn', this.crownJetDynAttr);
-    crownGeo.instanceCount = crownCount;
+    this.water = new FountainWater(this.scene, this.uniforms, music, ev.arcEvents, this.soft, seed);
 
-    const jetMaterial = new THREE.ShaderMaterial({
-      vertexShader: JET_VERT,
-      fragmentShader: JET_FRAG,
-      uniforms: this.uniforms,
-      transparent: true,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      toneMapped: false,
-    });
-    const crownMesh = new THREE.Mesh(crownGeo, jetMaterial);
-    crownMesh.frustumCulled = false;
-    crownMesh.renderOrder = 7;
-    this.scene.add(crownMesh);
-
-    // 7b. 喷泉第二阶与第三阶：中圈 24 道交织音阶抛物线水拱 + 外圈 36 道纤巧向心水晶水冠（统一 60 道清澈液丝抛物线）
-    const arcCount = 60;
-    const arcGeo = buildParabolicRibbonGeometry(56);
-    const arcGeomData = new Float32Array(arcCount * 4);
-    const arcStateData = new Float32Array(arcCount * 4);
-    for (let k = 0; k < 12; k++) {
-      const a0 = (k / 12) * Math.PI * 2;
-      // 外环 12 道：从 r=6.75m 跨过 30° 螺旋交织向池心 r=1.92m 跃入，形成水晶皇冠交叉水拱
-      arcGeomData.set([6.75, 1.92, a0, a0 + 0.52], k * 4);
-      // 内环 12 道：从 r=4.45m 反向旋转向外池 r=6.72m 优雅舒展
-      const a1 = a0 + Math.PI / 12;
-      arcGeomData.set([4.45, 6.72, a1, a1 - 0.44], (k + 12) * 4);
-    }
-    for (let k = 0; k < 36; k++) {
-      const a = (k / 36) * Math.PI * 2;
-      // 外圈 36 道纤细向心水帘：从池沿 r=7.86m 向池内 r=6.38m 划出晶莹抛物线并自然散落微水珠
-      arcGeomData.set([7.86, 6.38, a, a], (24 + k) * 4);
-    }
-    arcGeo.setAttribute('aArcGeom', new THREE.InstancedBufferAttribute(arcGeomData, 4));
-    this.arcStateAttr = new THREE.InstancedBufferAttribute(arcStateData, 4);
-    this.arcStateAttr.setUsage(THREE.DynamicDrawUsage);
-    arcGeo.setAttribute('aArcState', this.arcStateAttr);
-    arcGeo.instanceCount = arcCount;
-
-    const arcMesh = new THREE.Mesh(
-      arcGeo,
-      new THREE.ShaderMaterial({
-        vertexShader: ARC_VERT,
-        fragmentShader: ARC_FRAG,
-        uniforms: this.uniforms,
-        transparent: true,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-        toneMapped: false,
-      }),
-    );
-    arcMesh.frustumCulled = false;
-    arcMesh.renderOrder = 8;
-    this.scene.add(arcMesh);
-
-    // 8a. 细腻晶莹微水珠飞沫粒子（5200 颗锐利清透微水滴，折射点点银白星芒）
-    const sprayCount = 5200;
-    const sprayGeo = new THREE.BufferGeometry();
-    const sprayPos = new Float32Array(sprayCount * 3);
-    const spraySeeds = new Float32Array(sprayCount * 4);
-    for (let i = 0; i < sprayCount; i++) {
-      let baseR: number;
-      if (i < 2200) {
-        baseR = Math.pow(random(), 0.72) * 1.62;
-      } else if (i < 3600) {
-        baseR = (i % 2 === 0 ? 4.45 : 6.75) + (random() - 0.5) * 0.36;
-      } else {
-        baseR = 7.76 + (random() - 0.5) * 0.24;
-      }
-      spraySeeds[i * 4] = baseR;
-      spraySeeds[i * 4 + 1] = random() * Math.PI * 2;
-      spraySeeds[i * 4 + 2] = 0.25 + 0.75 * random();
-      spraySeeds[i * 4 + 3] = random();
-    }
-    sprayGeo.setAttribute('position', new THREE.Float32BufferAttribute(sprayPos, 3));
-    sprayGeo.setAttribute('aSpraySeed', new THREE.Float32BufferAttribute(spraySeeds, 4));
-    const sprayPoints = new THREE.Points(
-      sprayGeo,
-      new THREE.ShaderMaterial({
-        vertexShader: SPRAY_VERT,
-        fragmentShader: SPRAY_FRAG,
-        uniforms: this.uniforms,
-        transparent: true,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
-      }),
-    );
-    sprayPoints.frustumCulled = false;
-    sprayPoints.renderOrder = 9;
-    this.scene.add(sprayPoints);
-
-    // 9b. 气流托举漫天飘飞透光花瓣（420 片）
-    const driftCount = 420;
+    // 少量风吹落瓣，避免遮挡水流。
+    const driftCount = 52;
     const driftGeo = buildSinglePetalGeometry();
     const driftSeeds = new Float32Array(driftCount * 4);
     for (let i = 0; i < driftCount; i++) {
@@ -1976,8 +1438,8 @@ export class FountainScene implements MvScene {
     this.camera.updateProjectionMatrix();
   }
 
-  setViewport(_width: number, _height: number, pixelRatio: number): void {
-    this.uniforms.uPixelRatio.value = Math.max(1, pixelRatio);
+  setViewport(_width: number, height: number, _pixelRatio: number): void {
+    this.uniforms.uViewHeight.value = Math.max(1, height);
   }
 
   /** 带 26ms 柔顺起音阻尼的纯函数瞬态脉冲求值 */
@@ -2016,21 +1478,21 @@ export class FountainScene implements MvScene {
     } else if (variant === 'skim') {
       // 低角度掠水穿拱：贴近内圈花沿与波光池面滑行，仰望晶莹的抛物线水拱在头顶交织
       const theta = lerp(-0.42 * dir, 0.36 * dir, e);
-      const rad = lerp(9.6, 7.25, e);
-      const y = 1.24 + 0.10 * Math.sin(t * 0.32);
-      poseLookAt(pos, quat, Math.sin(theta) * rad, y, Math.cos(theta) * rad, 0, 2.25 + 0.15 * Math.sin(t * 0.24), -0.8);
+      const rad = lerp(10.4, 8.7, e);
+      const y = 1.12 + 0.08 * Math.sin(t * 0.32);
+      poseLookAt(pos, quat, Math.sin(theta) * rad, y, Math.cos(theta) * rad, 0, 2.45 + 0.15 * Math.sin(t * 0.24), -0.8);
     } else if (variant === 'crown') {
       // 斜高机位花冠俯瞰：圆形琉璃封面、12 重放射抛物线水拱与双层花海构成盛开的光之曼陀罗
       const theta = lerp(-0.34 * dir, 0.34 * dir, e);
       const rad = lerp(11.6, 9.8, e);
       const y = lerp(13.2, 14.4, Math.sin(k * Math.PI));
-      poseLookAt(pos, quat, Math.sin(theta) * rad, y, Math.cos(theta) * rad, 0, 0.45, -0.35);
+      poseLookAt(pos, quat, Math.sin(theta) * rad, y, Math.cos(theta) * rad, 0, 0.94, -0.35);
     } else {
       // courtyard（花畔平视微仰）：前景柔焦摇曳发光花簇，中景冲天水幕与镜面倒影，纵深感极强
       const theta = lerp(-0.26 * dir, 0.26 * dir, e);
-      const rad = lerp(14.3, 12.8, e);
-      const y = 2.08 + 0.14 * Math.sin(t * 0.26);
-      poseLookAt(pos, quat, Math.sin(theta) * rad, y, Math.cos(theta) * rad, 0, 2.15 + 0.12 * Math.sin(t * 0.2), -0.4);
+      const rad = lerp(15.1, 14.1, e);
+      const y = 2.55 + 0.12 * Math.sin(t * 0.26);
+      poseLookAt(pos, quat, Math.sin(theta) * rad, y, Math.cos(theta) * rad, 0, 2.70 + 0.12 * Math.sin(t * 0.2), -0.4);
     }
   }
 
@@ -2046,11 +1508,9 @@ export class FountainScene implements MvScene {
     const beat = music.at(t);
     const fg = music.foregroundAt(t);
     const lowEnv = music.env('low', t);
-    const midEnv = music.env('mid', t);
     const highEnv = music.env('high', t);
 
     const kickPulse = this.evalPulse(this.rawKickTimes, this.rawKickVals, t, 0.24);
-    const snarePulse = this.evalPulse(this.rawSnareTimes, this.rawSnareVals, t, 0.20);
     const hatPulse = this.evalPulse(this.rawHatTimes, this.rawHatVals, t, 0.14);
 
     // 收集最近 MAX_KICK_WAVES 次强底鼓距今的时间（驱动双层花坛并发扩散绽放光浪，新底鼓绝不截断旧光浪）
@@ -2064,114 +1524,22 @@ export class FountainScene implements MvScene {
     }
 
     // 段落情绪基准：主歌/间奏静谧涌泉，铺垫逐级蓄势，副歌/Drop 盛大音乐喷泉全开
-    const label = shot.section.label;
-    const secDrive = label === 'drop' ? 1.0
-      : label === 'chorus' ? 0.90
-      : label === 'build' || label === 'pre' ? 0.68
-      : label === 'intro' || label === 'break' || label === 'outro' ? 0.32
-      : 0.48;
-    const energy = clamp01(secDrive * 0.65 + shot.section.energy * 0.35);
+    const energy = fountainEnergy(shot.section);
 
     const phaseBreath = 0.92 + 0.14 * Math.sin(beat.phase * Math.PI);
     const sidechain = clamp01(phaseBreath - 0.10 * kickPulse + 0.12 * lowEnv);
     const hatSparkle = clamp01(hatPulse * 0.85 + highEnv * 0.48);
 
-    // 1. 更新 12 半音色度向量
+    // 更新音级颜色和喷口的出水记录。
     music.chromaAt(t, this.chromaBuf);
     let maxC = 0.001;
     for (let k = 0; k < 12; k++) if (this.chromaBuf[k] > maxC) maxC = this.chromaBuf[k];
     const normChroma = (k: number) => clamp01((this.chromaBuf[k] / maxC) * (0.35 + 0.65 * this.chromaBuf[k]));
 
-    // 2. 更新池心三层水晶皇冠液丝水柱簇（0: 中心主晶柱, 1..6: 内冠护卫水柱, 7..18: 外护冠纤细水柱）
     const centerSurge = clamp01(0.22 + 0.56 * energy + 0.34 * kickPulse + 0.26 * fg.level);
-    const mainHeight = (this.soft ? 0.86 : 1.0) * (1.70 + 5.60 * energy + 2.10 * kickPulse + 1.20 * fg.level);
-    const crownArr = this.crownJetDynAttr.array as Float32Array;
-    crownArr[0] = mainHeight;
-    crownArr[1] = 0.0;
-    crownArr[2] = clamp01(0.45 + 0.65 * kickPulse + 0.45 * energy);
-    crownArr[3] = 0.13;
+    this.water.update(t);
 
-    for (let k = 0; k < 6; k++) {
-      const cVal = normChroma((k * 2) % 12);
-      const wave = 0.5 + 0.5 * Math.sin(beat.pos * Math.PI * 0.5 + (k / 6) * Math.PI * 2);
-      const subH = (1.10 + 3.45 * energy + 1.20 * cVal + 0.95 * kickPulse) * (0.80 + 0.30 * wave);
-      const base = (k + 1) * 4;
-      crownArr[base] = subH;
-      crownArr[base + 1] = 0.16 + 0.12 * snarePulse;
-      crownArr[base + 2] = clamp01(0.32 + 0.52 * cVal + 0.35 * kickPulse);
-      crownArr[base + 3] = (k + 1) * 0.17;
-    }
-
-    for (let k = 0; k < 12; k++) {
-      const cVal = normChroma(k);
-      const wave = 0.5 + 0.5 * Math.cos(beat.pos * Math.PI * 0.5 - (k / 12) * Math.PI * 2);
-      const outerSubH = (0.68 + 2.15 * energy + 0.95 * cVal + 0.62 * kickPulse) * (0.76 + 0.34 * wave);
-      const base = (k + 7) * 4;
-      crownArr[base] = outerSubH;
-      crownArr[base + 1] = 0.28 + 0.16 * snarePulse;
-      crownArr[base + 2] = clamp01(0.28 + 0.50 * cVal + 0.30 * snarePulse);
-      crownArr[base + 3] = (k + 7) * 0.23;
-    }
-    this.crownJetDynAttr.needsUpdate = true;
-
-    // 3. 更新中圈 24 道音阶抛物线交织水拱 + 外圈 36 道纤巧向心水晶水冠（共 60 道清澈液丝抛物线）
-    const arcArr = this.arcStateAttr.array as Float32Array;
-    const pulsePos = new Float32Array(24).fill(-1);
-    const pulseAmp = new Float32Array(24).fill(0);
-
-    for (let i = lastIndex(this.arcTimes, t); i >= 0; i--) {
-      const ev = this.arcEvents[i];
-      const age = t - ev.t;
-      if (age < 0) continue;
-      if (age > ARC_FLIGHT * 1.28) break;
-      const slot = ev.ring * 12 + ev.note;
-      if (ev.amp > pulseAmp[slot]) {
-        pulsePos[slot] = age / ARC_FLIGHT;
-        pulseAmp[slot] = ev.amp;
-      }
-    }
-
-    for (let k = 0; k < 12; k++) {
-      const cVal = normChroma(k);
-      const chase = 0.5 + 0.5 * Math.sin(beat.pos * (Math.PI / 2) - (k / 12) * Math.PI * 2);
-      // 主歌轻柔保留少数优雅水弧；副歌/Drop 全部 12×2 水拱交织盛开
-      const outerFlow = clamp01((energy * 0.68 + cVal * 0.52) * (0.45 + 0.55 * chase));
-      const outerApex = 1.65 + 2.85 * energy + 0.95 * cVal;
-      arcArr[k * 4] = outerApex;
-      arcArr[k * 4 + 1] = outerFlow;
-      arcArr[k * 4 + 2] = pulsePos[k];
-      arcArr[k * 4 + 3] = pulseAmp[k];
-
-      const chaseInner = 0.5 + 0.5 * Math.cos(beat.pos * (Math.PI / 2) + (k / 12) * Math.PI * 2);
-      const innerFlow = clamp01((energy * 0.56 + cVal * 0.48 + snarePulse * 0.25) * (0.40 + 0.60 * chaseInner));
-      const innerApex = 1.15 + 1.95 * energy + 0.75 * cVal;
-      const idx2 = (k + 12) * 4;
-      arcArr[idx2] = innerApex;
-      arcArr[idx2 + 1] = innerFlow;
-      arcArr[idx2 + 2] = pulsePos[k + 12];
-      arcArr[idx2 + 3] = pulseAmp[k + 12];
-    }
-
-    // 外圈 36 道向心水晶水冠（正弦花冠旋转波 + 军鼓齐射水莲绽放，w=-1 标记纤巧向心水帘模式）
-    for (let k = 0; k < 36; k++) {
-      const ang = (k / 36) * Math.PI * 2;
-      const cVal = normChroma(k % 12);
-      const petalWave = 0.5 + 0.5 * Math.sin(ang * 6.0 - beat.pos * (Math.PI * 0.75));
-      const counterWave = 0.5 + 0.5 * Math.cos(ang * 3.0 + beat.pos * (Math.PI * 0.5));
-      const envMix = k % 3 === 0 ? lowEnv : k % 3 === 1 ? midEnv : highEnv;
-      const crownApex = (0.46 + 1.48 * energy) * (0.46 + 0.38 * petalWave + 0.24 * counterWave)
-        + 0.52 * cVal * energy
-        + 0.68 * snarePulse;
-      const crownFlow = clamp01(0.42 + 0.46 * envMix + 0.36 * snarePulse + 0.22 * cVal);
-      const base = (24 + k) * 4;
-      arcArr[base] = crownApex;
-      arcArr[base + 1] = crownFlow;
-      arcArr[base + 2] = -1.0;
-      arcArr[base + 3] = -1.0;
-    }
-    this.arcStateAttr.needsUpdate = true;
-
-    // 4. 填充池面活跃落水同心涟漪（全生命周期连续保留，寿命尾段由 Shader 平滑归零后再回收，绝无挤出瞬灭）
+    // 只传入仍在扩散的涟漪，尾段由着色器渐隐。
     let rCount = 0;
     for (let i = lastIndex(this.rippleTimes, t); i >= 0 && rCount < MAX_RIPPLES; i--) {
       const rp = this.ripples[i];
@@ -2188,7 +1556,7 @@ export class FountainScene implements MvScene {
       this.rippleB[i].set(0, 0, 0, 0);
     }
 
-    // 5. 同步全局着色器 Uniforms
+    // 同步全局着色器参数。
     const u = this.uniforms;
     u.uRippleCount.value = rCount;
     u.uTime.value = t;
@@ -2205,7 +1573,7 @@ export class FountainScene implements MvScene {
     (u.uChroma1.value as THREE.Vector4).set(normChroma(4), normChroma(5), normChroma(6), normChroma(7));
     (u.uChroma2.value as THREE.Vector4).set(normChroma(8), normChroma(9), normChroma(10), normChroma(11));
 
-    // 6. 后期效果调优：晶莹清澈的电影级微辉光，关闭 PULSE 段落切入暗墨闪黑（impact=0）与负片/双色闪白
+    // 压低高光拖尾，保留水珠的明暗层次。
     fx.impact = 0;
     fx.invert = 0;
     fx.duotone = 0;
@@ -2213,9 +1581,11 @@ export class FountainScene implements MvScene {
     fx.zoom = Math.min(fx.zoom, 0.045);
     fx.bloom = (this.soft ? 0.21 : 0.19) + 0.06 * centerSurge + 0.03 * hatSparkle;
     fx.vignette = 0.40;
-    fx.grain = 0.024;
+    fx.grain = 0.013;
+    fx.ca = Math.min(fx.ca, 0.08);
+    fx.echo = Math.min(fx.echo, 0.04);
 
-    // 8. 更新下部水池区的 3D 歌词排版
+    // 水池下沿保留歌词区域。
     this.rig.update(this.camera, ctx.lyrics, t, ctx.aspect, energy * 0.8);
   }
 }
