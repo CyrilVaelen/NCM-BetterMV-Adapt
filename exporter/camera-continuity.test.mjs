@@ -2797,6 +2797,126 @@ test('LaserScene 激光舞台：黑白/单调灰封面下注入红蓝紫白粉�
   }
 });
 
+test('黑白封面高潮交替呈现单色和协调双色，保持节拍与跳转一致', () => {
+  const m = mods;
+  const { init } = buildMockFixture();
+  const pixels = new Uint8ClampedArray(16 * 16 * 4);
+  for (let i = 0; i < pixels.length; i += 4) pixels.set([128, 128, 128, 255], i);
+  const cover = new THREE.DataTexture(pixels, 16, 16, THREE.RGBAFormat);
+  const section = { start: 0, end: 32, label: 'drop', energy: 0.9 };
+  const beats = Array.from({ length: 64 }, (_, i) => i * 0.5);
+  const music = new m.Music({
+    version: 1, duration: 32, bpm: 120, meter: 4, beats,
+    downbeats: beats.filter((_, i) => i % 4 === 0),
+    beatInBar: beats.map((_, i) => i % 4), sections: [section],
+    hits: { kick: [], snare: [] }, env: { fps: 30, rms: new Float32Array(960).fill(0.7) },
+  });
+  const longLyrics = new m.LyricTrack([{ start: 0, end: 31, words: [], text: 'long phrase' }]);
+  for (const label of ['drop', 'chorus']) {
+    section.label = label;
+    for (const lyrics of [longLyrics, new m.LyricTrack([])]) {
+    for (const variant of ['arena', 'tunnel']) {
+      const palette = { ...init.palette, mono: true };
+      const scene = new m.LaserScene({ ...init, cover, coverPixels: pixels, palette, music, lyrics, seed: 17 }, 'pulse');
+      const shot = { scene: 'laser', start: 0, end: 32, variant, seed: 17, section, sectionIndex: 0 };
+      const at = (t) => {
+        scene.update({ t, dt: 1 / 60, shotT: t, shot, music, lyrics, palette, fx: m.defaultFx(), aspect: 16 / 9 });
+        const span = scene.uniforms.uPalSpan.value;
+        assert.ok(span === 0 || span === 1, 'should use a single color or a narrow adjacent-color gradient');
+        if (span === 1) assert.ok(scene.uniforms.uLaserPrimary.value.distanceTo(scene.uniforms.uLaserSecondary.value) > 0.05);
+        return `${scene.uniforms.uPalBase.value}:${span}`;
+      };
+      const slots = [0.1, 4.1, 8.1, 12.1, 16.1, 20.1].map(at);
+      assert.equal(new Set(slots).size, 6, '12 小节应使用六个不同色彩组合');
+      assert.ok(slots[0].endsWith(':0') && slots[1].endsWith(':1') && slots[2].endsWith(':0'), 'single and multi-color cues must alternate');
+      assert.equal(at(1.9), slots[0], '双小节内不随每拍变化');
+      assert.equal(at(3.99), slots[0]);
+      assert.equal(at(4), slots[1], '应在真实小节首拍切换');
+      assert.equal(at(20.1), slots[5], '跳转后颜色应一致');
+      assert.equal(scene.uniforms.uRecolorExtra.value.x, 0, '灰阶封面仍应保持原色');
+    }
+    }
+  }
+  // A 60 BPM half-time grid represents the same phrase as 120 BPM: switch on each downbeat.
+  section.label = 'chorus';
+  const halfBeats = Array.from({ length: 32 }, (_, i) => i);
+  const halfMusic = new m.Music({
+    version: 1, duration: 32, bpm: 60, meter: 4, beats: halfBeats,
+    downbeats: halfBeats.filter((_, i) => i % 4 === 0), beatInBar: halfBeats.map((_, i) => i % 4),
+    sections: [section], hits: { kick: [], snare: [] }, env: { fps: 30, rms: new Float32Array(960).fill(0.7) },
+  });
+  const palette = { ...init.palette, mono: true };
+  const halfScene = new m.LaserScene({ ...init, cover, coverPixels: pixels, palette, music: halfMusic, lyrics: longLyrics, seed: 17 }, 'pulse');
+  const shot = { scene: 'laser', start: 0, end: 32, variant: 'arena', seed: 17, section, sectionIndex: 0 };
+  const halfAt = t => {
+    halfScene.update({ t, dt: 1 / 60, shotT: t, shot, music: halfMusic, lyrics: longLyrics, palette, fx: m.defaultFx(), aspect: 16 / 9 });
+    return `${halfScene.uniforms.uPalBase.value}:${halfScene.uniforms.uPalSpan.value}`;
+  };
+  assert.equal(halfAt(0.1), halfAt(3.99));
+  assert.equal(new Set([0.1, 4.1, 8.1, 12.1].map(halfAt)).size, 4, 'half-time analysis must still show four colors in 16 seconds');
+});
+
+test('晚霞水台为黑白封面提供多色天空且保留原画，彩色封面仍沿用原有取色', async () => {
+  const { init } = buildMockFixture();
+  const monoPixels = new Uint8ClampedArray(32 * 32 * 4);
+  for (let i = 0; i < monoPixels.length; i += 4) monoPixels.set([120, 120, 120, 255], i);
+  const original = Uint8ClampedArray.from(monoPixels);
+  const cover = new THREE.DataTexture(monoPixels, 32, 32, THREE.RGBAFormat);
+  const monoInit = { ...init, cover, coverPixels: monoPixels, palette: { ...init.palette, mono: true } };
+  const mono = new mods.SunsetScene(monoInit, 'pulse');
+  assert.equal(mono.uniforms.uCover.value, cover, 'the original cover texture must remain on the water');
+  assert.deepEqual(monoPixels, original, 'the source cover pixels must not be recolored');
+  const names = ['uSkyUpper', 'uSkyMid', 'uSkyVivid', 'uSkyWarm', 'uSkyAfterglow'];
+  const sky = names.map(name => mono.uniforms[name].value);
+  for (const color of sky) assert.ok(Math.max(color.x, color.y, color.z) - Math.min(color.x, color.y, color.z) > 0.1);
+  assert.ok(sky[0].z > sky[0].x && sky[0].x > sky[0].y, 'upper sky should be violet');
+  assert.ok(sky[4].x > sky[4].y && sky[4].y > sky[4].z, 'horizon should be warm');
+  const again = new mods.SunsetScene(monoInit, 'pulse');
+  for (const name of names) assert.ok(mono.uniforms[name].value.distanceTo(again.uniforms[name].value) < 1e-10);
+
+  const { extractCoverTone, tuneCoverStop, linearVec3FromHsl } = await vite.ssrLoadModule('/src/scenes/coverTone.ts');
+  const tone = extractCoverTone(init);
+  assert.equal(tone.mono, false);
+  const colored = new mods.SunsetScene(init, 'pulse');
+  const expected = tuneCoverStop(tone.mid, tone, 0.68, 0.74, 0.68, 0.90, 3);
+  assert.ok(colored.uniforms.uSkyVivid.value.distanceTo(linearVec3FromHsl(expected.h, expected.s, expected.l)) < 1e-10,
+    'colored-cover sunset should retain its cover-derived palette');
+});
+
+test('花园喷泉与涅槃舞台为黑白封面添加环境色，并保留原图和彩色封面取色', async () => {
+  const { init } = buildMockFixture();
+  const pixels = new Uint8ClampedArray(32 * 32 * 4);
+  for (let i = 0; i < pixels.length; i += 4) pixels.set([120, 120, 120, 255], i);
+  const before = Uint8ClampedArray.from(pixels);
+  const cover = new THREE.DataTexture(pixels, 32, 32, THREE.RGBAFormat);
+  const monoInit = { ...init, cover, coverPixels: pixels, palette: { ...init.palette, mono: true } };
+  const fountain = new mods.FountainScene(monoInit, 'pulse');
+  const phoenix = new mods.PhoenixScene(monoInit, 'pulse');
+  assert.equal(fountain.uniforms.uCover.value, cover);
+  assert.equal(phoenix.uniforms.uCover.value, cover);
+  assert.deepEqual(pixels, before, 'the original grayscale cover must remain unchanged');
+  const u = fountain.uniforms;
+  assert.ok(u.uWaterGlow.value.z > u.uWaterGlow.value.x, 'fountain water should have a blue tint');
+  assert.ok(u.uPetalPrimary.value.x > u.uPetalPrimary.value.y, 'flowers should have pink hues');
+  assert.ok(u.uFoliageRim.value.y > u.uFoliageRim.value.x, 'foliage should retain natural greens');
+  const p = phoenix.uniforms;
+  assert.ok(p.uFireMid.value.x > p.uFireMid.value.y && p.uFireMid.value.y > p.uFireMid.value.z, 'fire should be warm');
+  assert.ok(p.uLeadA.value[1].x > p.uLeadA.value[1].z, 'main lead should be warm');
+  assert.ok(p.uLeadB.value[1].z > p.uLeadB.value[1].y, 'second lead should be violet');
+  const again = new mods.PhoenixScene(monoInit, 'pulse');
+  assert.ok(p.uLeadB.value[1].distanceTo(again.uniforms.uLeadB.value[1]) < 1e-10);
+
+  const { extractCoverTone, tuneCoverStop, linearVec3FromHsl } = await vite.ssrLoadModule('/src/scenes/coverTone.ts');
+  const tone = extractCoverTone(init);
+  assert.equal(tone.mono, false);
+  const coloredPhoenix = new mods.PhoenixScene(init, 'pulse');
+  const expected = tuneCoverStop(tone.mid, tone, 0.52, 0.60, 0.85, 0.99, 0);
+  assert.ok(coloredPhoenix.uniforms.uFireMid.value.distanceTo(linearVec3FromHsl(expected.h, expected.s, expected.l)) < 1e-10);
+  const coloredFountain = new mods.FountainScene(init, 'pulse');
+  const expectedWater = tuneCoverStop(tone.bright, tone, 0.62, 0.80, 0.58, 0.92, 4);
+  assert.ok(coloredFountain.uniforms.uWaterGlow.value.distanceTo(linearVec3FromHsl(expectedWater.h, expectedWater.s, expectedWater.l)) < 1e-10);
+});
+
 test('LaserScene 激光舞台：主舞台平台面积增大以承托所有氛围灯，杜绝任何氛围灯在平台外悬空', () => {
   const m = mods;
   const { music, lyrics, init } = buildMockFixture();

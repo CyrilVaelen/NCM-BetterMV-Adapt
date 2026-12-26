@@ -160,8 +160,9 @@ function stamp() {
   return new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(new Date()).replace(/[^0-9]/g,'');
 }
 
-export async function startServer({ settings: supplied, settingsPath = SETTINGS, runner = renderJob, useVite = true } = {}) {
-  const settings = supplied ?? await loadSettings(settingsPath);
+export async function startServer({ settings: supplied, settingsPath, runner = renderJob, useVite = true } = {}) {
+  const effectiveSettingsPath = settingsPath !== undefined ? settingsPath : (supplied ? null : SETTINGS);
+  const settings = supplied ?? await loadSettings(effectiveSettingsPath);
   if (!/^[a-f0-9]{64}$/.test(settings.token) || !Number.isInteger(settings.port) || settings.port < 1024 || settings.port > 65535) throw new Error('导出工具配置不正确');
   for (const dir of [settings.jobDir, settings.outputDir]) await fsp.mkdir(dir, {recursive:true});
   const jobs = new Map(), queue = [];
@@ -238,7 +239,9 @@ export async function startServer({ settings: supplied, settingsPath = SETTINGS,
     await fsp.mkdir(targetDir, { recursive: true });
     if (metadata.outputDir && targetDir !== settings.outputDir) {
       settings.outputDir = targetDir;
-      void saveSettings(settings, settingsPath).catch(console.error);
+      if (effectiveSettingsPath) {
+        void saveSettings(settings, effectiveSettingsPath).catch(console.error);
+      }
     }
     const outputName=`${safeFilename(metadata.song.name)}-${stamp()}-${id.slice(0,8)}.mp4`;
     const job={
@@ -291,7 +294,9 @@ export async function startServer({ settings: supplied, settingsPath = SETTINGS,
           const selected = await pickFolderDialog(initial);
           if(selected){
             settings.outputDir = path.resolve(selected);
-            void saveSettings(settings, settingsPath).catch(console.error);
+            if (effectiveSettingsPath) {
+              void saveSettings(settings, effectiveSettingsPath).catch(console.error);
+            }
             return json(res, 200, { ok: true, path: settings.outputDir });
           }
           return json(res, 200, { ok: true, path: null, cancelled: true, current: settings.outputDir });
@@ -341,7 +346,7 @@ export async function startServer({ settings: supplied, settingsPath = SETTINGS,
 
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const settings=await loadSettings();
-  const app=await startServer({settings});
+  const app=await startServer({settings, settingsPath: SETTINGS});
   console.log('MV 导出工具已启动。请在网易云的 MV 页面点击“导出视频”。');
   console.log(`视频保存到：${settings.outputDir}`);
   console.log('导出期间请保留本窗口；关闭窗口会停止导出工具。');

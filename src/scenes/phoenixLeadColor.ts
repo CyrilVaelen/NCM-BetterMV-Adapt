@@ -76,7 +76,17 @@ function buildStops(group: Cluster[], tone: CoverToneStops, lightBias: number): 
 }
 
 function fallbackGroups(tone: CoverToneStops): LeadColorGroups {
-  const stop = (h: number, s: number, l: number) => linearVec3FromHsl(h, tone.mono ? 0.04 : s, l);
+  if (tone.mono) {
+    // No cover hue exists to follow: warm fire and a restrained violet-rose complement keep both lead layers distinct.
+    return {
+      a: [linearVec3FromHsl(8, 0.72, 0.40), linearVec3FromHsl(20, 0.82, 0.53),
+        linearVec3FromHsl(32, 0.84, 0.68), linearVec3FromHsl(45, 0.68, 0.86)],
+      b: [linearVec3FromHsl(270, 0.58, 0.38), linearVec3FromHsl(290, 0.62, 0.50),
+        linearVec3FromHsl(310, 0.62, 0.66), linearVec3FromHsl(330, 0.52, 0.84)],
+      info: { hueA: 20, hueB: 290, split: 'fallback' },
+    };
+  }
+  const stop = (h: number, s: number, l: number) => linearVec3FromHsl(h, s, l);
   const hA = tone.highHue, hB = tone.deepHue;
   return {
     a: [stop(hA, 0.88, 0.46), stop(hA, 0.94, 0.60), stop(hA, 0.96, 0.73), stop(hA, 0.82, 0.89)],

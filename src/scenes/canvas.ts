@@ -390,12 +390,10 @@ void main() {
   vec2 sh = shape();
   if (sh.x < 0.004) discard;
 #if ${pass} == 0
-  // The cover's colour here, dragged back along the stroke by the bristles (a splash: outwards from its middle).
+  // Paint always takes its color from the same place on the cover: new marks reveal the picture without dragging
+  // its features in different directions. Their shapes, thickness and timing still follow the brush and music.
   bool stroke = int(vC.x + 0.5) == 0;
-  vec2 dir = stroke ? vA.zw : normalize(vLocal + 1e-4) * (int(vC.x + 0.5) == 1 ? 1.0 : 0.0);
-  vec3 col = vec3(0.0);
-  for (int i = 0; i < 4; i++) col += texture(uCover, coverUv(vWorld - dir * 2.2 * float(i)), uBlur).rgb;
-  col *= 0.25;
+  vec3 col = texture(uCover, coverUv(vWorld), uBlur).rgb;
   // (A little lighter and darker along the bristles; with ink, clear streaks.)
   float br = n1(vLocal.y * 0.55 + vC.y);
   if (uBristle > 0.2) br = br * 0.7 + n1(vLocal.y * 2.1 + vC.y * 1.3) * 0.3;
@@ -441,8 +439,7 @@ const float S = ${S.toFixed(1)}, E = ${(1 / MAP).toFixed(7)};
 float H(vec2 uv) { return ${PILE.toFixed(2)} * (1.0 - exp(-texture(uThick, uv).r / ${PILE.toFixed(2)})); }
 void main() {
   vec2 uv = (vWorld.xz + S * 0.5) / S;
-  // Notes flex the paint's edges and travel across the wet relief, without changing any stamp's time.
-  uv += (uVoice * 0.0018 + uAttack * 0.0012) * vec2(sin(vWorld.z * 0.06 + uFlow * 0.6), cos(vWorld.x * 0.05 - uFlow * 0.5));
+  // Keep the painted picture and its relief registered to the canvas as the music plays.
   vec4 paint = texture(uColor, uv);
   // The coverage's half-way line is the paint's edge, kept sharp however close the camera comes (the map's texels
   // are a quarter unit: magnified, its edges would be steps).
@@ -540,7 +537,6 @@ const float S = ${S.toFixed(1)};
 #define FOG uInkFog
 void main() {
   vec2 uv = (vWorld.xz + S * 0.5) / S;
-  uv += (uVoice * 0.002 + uAttack * 0.001) * vec2(sin(vWorld.z * 0.05 + uFlow * 0.5), cos(vWorld.x * 0.04 - uFlow * 0.4));
   // The ink spreads into the fibres: the coverage read through a little wander, its edge broken and feathered.
   vec2 wander = vec2(n2(vWorld.xz * 0.6), n2(vWorld.xz * 0.6 + 7.1)) - 0.5;
   vec4 paint = texture(uColor, uv + wander * 0.0012);

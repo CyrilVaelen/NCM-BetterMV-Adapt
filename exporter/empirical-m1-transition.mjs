@@ -74,6 +74,7 @@ async function runEmpiricalChallenge() {
   });
 
   const { Director } = await vite.ssrLoadModule('/src/director/director.ts');
+  const { TransitionKind } = await vite.ssrLoadModule('/src/render/shots.ts');
   const { defaultFx } = await vite.ssrLoadModule('/src/render/engine.ts');
   const { Music } = await vite.ssrLoadModule('/src/director/music.ts');
   const { LyricTrack } = await vite.ssrLoadModule('/src/director/lyrics.ts');
@@ -608,6 +609,39 @@ async function runEmpiricalChallenge() {
         assert.equal(f.fx.pixel, base.fx.pixel, `Frame pixel mismatch at t=${t}`);
       }
       console.log('    Validated 10,000 high-frequency Director.frame() calls with 100% determinism');
+    });
+
+    testCase('Every armillary entry dissolves after the boundary without a dip or impact', () => {
+      for (const style of Object.values(STYLES)) {
+        for (const variant of ['orbit', 'gather']) {
+          for (const sectionChange of [false, true]) {
+            const section = env.sections[0];
+            const incomingSection = sectionChange ? env.sections[1] : section;
+            const updates = [];
+            const makeScene = (id) => ({ scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(),
+              update: ({ t }) => updates.push([id, t]) });
+            const plates = { drive: makeScene('drive'), crystal: makeScene('crystal') };
+            const shots = [
+              { scene: 'drive', start: 15.2, end: 16, variant: 'front', seed: 1, section, sectionIndex: 0 },
+              { scene: 'crystal', start: 16, end: 20, variant, seed: 2, section: incomingSection, sectionIndex: sectionChange ? 1 : 0 },
+            ];
+            const d = new Director(style, shots, plates, env.music, new LyricTrack([], 60), palette);
+            const before = d.frame(15.999, 1 / 60, 16 / 9);
+            const start = d.frame(16, 1 / 60, 16 / 9);
+            const middle = d.frame(16.18, 1 / 60, 16 / 9);
+            const end = d.frame(16.37, 1 / 60, 16 / 9);
+            assert.equal(before.fx.fade, 0, `${style.id}/${variant}: unexpected outgoing dip`);
+            assert.equal(start.transition?.kind, TransitionKind.dissolve);
+            assert.equal(start.transition.progress, 0);
+            assert.equal(start.fx.fade, 0);
+            assert.equal(start.fx.impact, 0);
+            assert(middle.transition.progress > 0 && middle.transition.progress < 1);
+            assert.equal(middle.transition.from.scene, plates.drive.scene);
+            assert(updates.some(([id, t]) => id === 'crystal' && t === 16.18), 'incoming animation must advance');
+            assert.equal(end.transition, null);
+          }
+        }
+      }
     });
   }
 

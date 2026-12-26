@@ -2332,7 +2332,7 @@ export class PhoenixScene implements MvScene {
 
     const { palette, music } = init;
     const tone = extractCoverTone(init);
-    this.scene.background = colorFromHsl(tone.deepHue, tone.mono ? 0.04 : 0.45, 0.06);
+    this.scene.background = colorFromHsl(tone.mono ? 275 : tone.deepHue, 0.45, 0.06);
 
     this.soundWaves = buildSoundWaves(music, init.seed ?? 20261021);
     this.soundWaveTimes = Float64Array.from(this.soundWaves, w => w.t);
@@ -2351,12 +2351,13 @@ export class PhoenixScene implements MvScene {
       return linearVec3FromHsl(c.h, c.s, c.l);
     };
 
-    const stageDark  = mkLin(tone.dark,      0.06, 0.10, 0.28, 0.56, -6);
-    const smokeWarm  = mkLin(tone.mid,       0.56, 0.65, 0.46, 0.80,  2);
-    const fireDeep   = mkLin(tone.midDark,   0.38, 0.46, 0.78, 0.96, -8);
-    const fireMid    = mkLin(tone.mid,       0.52, 0.60, 0.85, 0.99,  0);
-    const fireBright = mkLin(tone.bright,    0.66, 0.74, 0.88, 1.00,  8);
-    const fireCore   = mkLin(tone.highlight, 0.84, 0.92, 0.72, 0.96, 14);
+    // A gray cover has no hue to follow; preserve the artwork and give the stage natural warm firelight.
+    const stageDark  = tone.mono ? linearVec3FromHsl(275, 0.35, 0.08) : mkLin(tone.dark,      0.06, 0.10, 0.28, 0.56, -6);
+    const smokeWarm  = tone.mono ? linearVec3FromHsl(23, 0.50, 0.60) : mkLin(tone.mid,       0.56, 0.65, 0.46, 0.80,  2);
+    const fireDeep   = tone.mono ? linearVec3FromHsl(8, 0.76, 0.42) : mkLin(tone.midDark,   0.38, 0.46, 0.78, 0.96, -8);
+    const fireMid    = tone.mono ? linearVec3FromHsl(20, 0.82, 0.56) : mkLin(tone.mid,       0.52, 0.60, 0.85, 0.99,  0);
+    const fireBright = tone.mono ? linearVec3FromHsl(32, 0.82, 0.70) : mkLin(tone.bright,    0.66, 0.74, 0.88, 1.00,  8);
+    const fireCore   = tone.mono ? linearVec3FromHsl(45, 0.68, 0.88) : mkLin(tone.highlight, 0.84, 0.92, 0.72, 0.96, 14);
 
     // 双 Lead 代表色：A = 明亮主奏 Lead（封面中更明亮的一组颜色），B = 温暖和声/键盘 Lead（更深沉的一组）
     const leadGroups = extractLeadColorGroups(init, tone);

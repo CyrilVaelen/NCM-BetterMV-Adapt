@@ -4,13 +4,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { startServer, validateMetadata, safeFilename } from './server.mjs';
+import { startServer, validateMetadata, safeFilename, SETTINGS } from './server.mjs';
 import { buildFfmpegArgs, detectHevcEncoder } from './runner.mjs';
 import ffmpegPath from 'ffmpeg-static';
 
 test('local export API authenticates requests, rejects external origins and persists completed jobs', async () => {
   const temp=await fs.mkdtemp(path.join(os.tmpdir(),'bmv-export-test-'));
   const settings={token:randomBytes(32).toString('hex'),port:29516,jobDir:path.join(temp,'jobs'),outputDir:path.join(temp,'outputs')};
+  const settingsPath=path.join(temp,'export-settings.json');
   let calls=0;
   const runner=async(job,_options,update)=>{
     calls++;await update({state:'rendering',progress:.5,frames:5,totalFrames:10});
@@ -20,7 +21,7 @@ test('local export API authenticates requests, rejects external origins and pers
   let app;
   const headers={'X-BetterMV-Token':settings.token};
   try{
-    app=await startServer({settings,runner,useVite:false});
+    app=await startServer({settings,settingsPath,runner,useVite:false});
     const base=app.baseUrl;
     assert.equal((await fetch(base+'/api/health')).status,401);
     assert.equal((await fetch(base+'/api/health',{headers:{...headers,Origin:'https://example.com'}})).status,403);
@@ -48,6 +49,15 @@ test('local export API authenticates requests, rejects external origins and pers
     const customJob = await customResp.json();
     assert.equal(customJob.outputDir, customDir);
     assert.ok(customJob.outputPath.startsWith(customDir));
+    let persisted = null;
+    for (let n = 0; n < 50; n++) {
+      try {
+        persisted = JSON.parse(await fs.readFile(settingsPath, 'utf8'));
+        if (persisted?.outputDir === customDir) break;
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(persisted?.outputDir, customDir);
     assert.equal((await fetch(base + '/api/open-folder', { method: 'POST', headers, body: JSON.stringify({ path: customDir }) })).status, 200);
 
     let result;
@@ -64,7 +74,7 @@ test('local export API authenticates requests, rejects external origins and pers
     const video=await fetch(base+`/api/exports/${job.id}/video`,{headers:{Cookie:cookie,Range:'bytes=0-3'}});
     assert.equal(video.status,206);assert.equal((await video.arrayBuffer()).byteLength,4);
     await app.close();app=null;
-    app=await startServer({settings,runner,useVite:false});
+    app=await startServer({settings,settingsPath,runner,useVite:false});
     assert.equal((await(await fetch(app.baseUrl+'/api/exports/'+job.id,{headers})).json()).state,'completed');
   }finally{
     if(app)await app.close();
@@ -112,4 +122,56 @@ test('submission rejects unsupported format and unsafe output names stay inside 
   assert.equal(stdArgs[stdArgs.indexOf('-b:a')+1],'224k');
   assert.equal(safeFilename('CON'),'BetterMV');
   assert.equal(safeFilename('a/b\\c:*?'),'a_b_c___');
+});
+
+test('startServer with in-memory settings does not overwrite real settings file', async () => {
+  const before = await fs.readFile(SETTINGS, 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'bmv-export-isolate-'));
+  const settings = {
+    token: randomBytes(32).toString('hex'),
+    port: 29517,
+    jobDir: path.join(temp, 'jobs'),
+    outputDir: path.join(temp, 'outputs'),
+  };
+  const runner = async job => {
+    await fs.writeFile(job.outputPath, 'isolated-test-output');
+    return { frames: 1, duration: 1 };
+  };
+  let app;
+  try {
+    app = await startServer({ settings, runner, useVite: false });
+    const headers = { 'X-BetterMV-Token': settings.token };
+    const customDir = path.join(temp, 'custom-dir-no-persist');
+    const meta = {
+      song: { id: 3, name: 'IsolationSong', artists: ['Test'] },
+      format: { width: 1280, height: 720, fps: 30, duration: 1 },
+      lines: [],
+      outputDir: customDir,
+    };
+    const form = new FormData();
+    form.append('metadata', JSON.stringify(meta));
+    form.append('audio', new Blob([Buffer.alloc(64)]), 'test.audio');
+    form.append('cover', new Blob([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1kAAAAASUVORK5CYII=', 'base64')]), 'test.png');
+    const resp = await fetch(app.baseUrl + '/api/exports', { method: 'POST', headers, body: form });
+    assert.equal(resp.status, 202);
+    const job = await resp.json();
+    for (let n = 0; n < 100; n++) {
+      const state = await (await fetch(app.baseUrl + '/api/exports/' + job.id, { headers })).json();
+      if (state.state === 'completed') break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const after = await fs.readFile(SETTINGS, 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    assert.equal(after, before);
+  } finally {
+    if (app) await app.close();
+    const real = await fs.realpath(temp);
+    await fs.rm(real, { recursive: true, force: true });
+  }
 });

@@ -417,8 +417,8 @@ function orderSwatchesAsSmoothGradient(swatches: ExtractedCoverSwatch[]): Extrac
  * 优先在内部色槽 [1..4] 中按感知对比度最大化跳跃排序（避开模式 A 空间渐变的端点基槽 0 与 5），
  * 保证模式 A <-> 模式 B 跨乐句切换及模式 B 内部每句切换时色槽均 100% 干脆跳变、绝不撞槽重复。
  */
-function buildDistinctUnisonOrder(ordered: ExtractedCoverSwatch[]): number[] {
-  const candidates = ordered.length >= 6
+function buildDistinctUnisonOrder(ordered: ExtractedCoverSwatch[], includeEdges = false): number[] {
+  const candidates = ordered.length >= 6 && !includeEdges
     ? [1, 2, 3, 4]
     : Array.from({ length: ordered.length }, (_, i) => i);
 
@@ -711,6 +711,8 @@ export function recolorCoverPixels(
 
 export interface CoverLaserPaletteResult {
   mono: boolean;
+  /** The source cover needed the vivid fallback palette, rather than extracted cover colors. */
+  vividFallback: boolean;
   lyricHue: number;
   lyricSat: number;
   laserPalette: THREE.Vector3[];
@@ -808,7 +810,7 @@ function buildCoverLaserColors(init: SceneInit, scheme: CoverRecolorScheme): Cov
       clusterRgbToLaserSwatch(c.r, c.g, c.b, 1 / 6, (i % 2 === 1 ? -0.02 : 0.02)),
     );
     const ordered = orderSwatchesAsSmoothGradient(rawSwatches);
-    const unisonSlots = buildDistinctUnisonOrder(ordered);
+    const unisonSlots = buildDistinctUnisonOrder(ordered, true);
     const laserPalette = ordered.map(s => s.col);
     const laserCores = ordered.map(s => s.core);
 
@@ -820,6 +822,7 @@ function buildCoverLaserColors(init: SceneInit, scheme: CoverRecolorScheme): Cov
 
     return {
       mono: false,
+      vividFallback: true,
       lyricHue: lyricHsl.h,
       lyricSat: clampRange(lyricSw.sOut * 1.15, 0.65, 0.95),
       laserPalette,
@@ -1119,6 +1122,7 @@ function buildCoverLaserColors(init: SceneInit, scheme: CoverRecolorScheme): Cov
 
   return {
     mono: false,
+    vividFallback: false,
     lyricHue: lyricHsl.h,
     lyricSat: clampRange(lyricSw.sOut * 1.08, 0.06, 0.90),
     laserPalette,
@@ -4898,24 +4902,37 @@ export class LaserScene implements MvScene {
     }
     blackout = clamp01(blackout);
 
-    const isUnisonMode = isBreak
+    // An energetic refrain can be classified as chorus rather than drop by song analysis.
+    const vividDrop = this.pal.vividFallback && (isDrop || isChorus);
+    const uRing = this.pal.unisonSlots.length > 0 ? this.pal.unisonSlots : [0, 5];
+    // Follow the downbeat grid; half-time tempo estimates need one bar to match two at dance tempo.
+    const downbeats = music.downbeats;
+    const vividBar = downbeats.length
+      ? Math.max(0, lastIndex(downbeats, t) - lastIndex(downbeats, sec.start))
+      : barsIntoSec;
+    const barsPerColor = music.a.bpm > 0 && music.a.bpm < 85 ? 1 : 2;
+    const vividStep = Math.floor(vividBar / barsPerColor);
+    const vividSlot = uRing[vividStep % uRing.length];
+    // Alternate a unified color with a narrow gradient between neighbouring palette colors.
+    const isUnisonMode = vividDrop ? vividStep % 2 === 0 : (isBreak
       ? false
       : isBuild
         ? buildProgress >= 0.55
         : (isInLyricPhrase && lyricLineIdx >= 0)
           ? ((Math.floor(lyricLineIdx / 2) % 2) === 1)
-          : ((Math.floor(barsIntoSec / 4) % 2) === 1);
+          : ((Math.floor(barsIntoSec / 4) % 2) === 1));
 
     // 解析当前色彩映射参数并同步主副环境光向量
     const u = this.uniforms;
-    const uRing = this.pal.unisonSlots.length > 0 ? this.pal.unisonSlots : [0, 5];
     let activeUnisonSlot = uRing[0];
     let palBase = 0.0;
     let palSpan = 5.0;
     let sheetSpread = 0.36;
 
     if (isUnisonMode) {
-      if (isInLyricPhrase && lyricLineIdx >= 0) {
+      if (vividDrop) {
+        activeUnisonSlot = vividSlot;
+      } else if (isInLyricPhrase && lyricLineIdx >= 0) {
         // 【歌词唱诵期间】：色彩槽严格绑定每句歌词开头时间戳（line.start），句内绝对锁定，绝不在歌词唱到一半时因军鼓/定时器突兀变色
         activeUnisonSlot = uRing[lyricLineIdx % uRing.length];
       } else if (isBuild && buildProgress >= 0.78) {
@@ -4938,6 +4955,18 @@ export class LaserScene implements MvScene {
       (u.uLaserPrimaryCore.value as THREE.Vector3).copy(uCore);
       (u.uLaserSecondaryCore.value as THREE.Vector3).copy(uCore);
       (u.uBlinderWarm.value as THREE.Vector3).copy(uCol);
+    } else if (vividDrop) {
+      // Adjacent swatches are ordered as a smooth gradient, so simultaneous lights stay harmonious.
+      const leftIdx = vividSlot === 0 ? 0 : vividSlot - 1;
+      const rightIdx = leftIdx + 1;
+      palBase = leftIdx;
+      palSpan = 1;
+      sheetSpread = 0.12;
+      (u.uLaserPrimary.value as THREE.Vector3).copy(this.pal.laserPalette[leftIdx]);
+      (u.uLaserSecondary.value as THREE.Vector3).copy(this.pal.laserPalette[rightIdx]);
+      (u.uLaserPrimaryCore.value as THREE.Vector3).copy(this.pal.laserCores[leftIdx]);
+      (u.uLaserSecondaryCore.value as THREE.Vector3).copy(this.pal.laserCores[rightIdx]);
+      (u.uBlinderWarm.value as THREE.Vector3).copy(this.pal.blinderWarm);
     } else {
       // 模式 A：空间渐变极性翻转严格与歌词行序号奇偶对齐（lyricLineIdx % 2 === 1），避免在歌词中途翻转渐变极性；
       // 纯音乐/无歌词段落按 8 小节乐句顺滑翻转

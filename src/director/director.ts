@@ -634,6 +634,13 @@ export class Director {
       const prev = this.shots[i - 1];
       out.push(cut);
       if (!prev) return;
+      if (shot.scene === 'crystal' && prev.scene !== 'crystal') {
+        // The armillary should emerge while its own opening animation runs, even after a short accelerated shot.
+        // Limit the overlap to both shots so it cannot collide with an adjacent transition or the Drop entry.
+        cut.kind = TransitionKind.dissolve;
+        cut.post = Math.min(0.9, beat * 1.5, (prev.end - prev.start) * 0.45, (shot.end - shot.start) * 0.45);
+        return;
+      }
       if (!this.pure && tr.dropPunch && shot.section.label === 'drop' && prev.section.label !== 'drop' && prev.scene !== shot.scene) {
         // Finish the blend on the musical entry, not after it. The next scene is held at its first frame in frame().
         cut.kind = TransitionKind.dissolve;
@@ -744,7 +751,7 @@ export class Director {
       // (The user: “有些时候的闪光效果太重了” — a lift of light, not a white-out.)
       // An impact frame (three frames of the cover's ink and signal colour, swapped every other section) marks the
       // entry: a change of colour and shape, not of light.
-      if (tr.flash && shot.section.label !== 'drop' && jump > 0.3 && since < 0.05) { fx.impact = 1; fx.impactInvert = shot.sectionIndex % 2; }
+      if (tr.flash && shot.scene !== 'crystal' && shot.section.label !== 'drop' && jump > 0.3 && since < 0.05) { fx.impact = 1; fx.impactInvert = shot.sectionIndex % 2; }
       if (tr.dropPunch && shot.section.label === 'drop') fx.zoom = Math.exp(-since / 0.35) * 0.9;
     } else if (tr.glitch && prev && prev.scene !== shot.scene && !(shot.section.label === 'drop' && prev.section.label !== 'drop') && shot.section.energy > 0.55 && since < 0.12 && !cut.kind && !(shot.run && shot.run.start < shot.start)) {
       // (Not on the cuts inside a run or smooth same-scene camera blends: a glitch there breaks continuity.)
@@ -799,7 +806,7 @@ export class Director {
     // Dips to ink around cuts: full at section changes, half inside a section — unless a transition or smooth camera blend joins them.
     if (tr.dip > 0) {
       const depth = (a: Shot | undefined, b: Shot | undefined, c: Cut | undefined) => (
-        !a || !b || b.section.label === 'drop' ? 0
+        !a || !b || b.scene === 'crystal' || b.section.label === 'drop' ? 0
         : a.section !== b.section ? 1
         : (c && c.kind) || (a.scene === b.scene && !WHIP_SAME_PLATES.has(b.scene)) ? 0
         : 0.55

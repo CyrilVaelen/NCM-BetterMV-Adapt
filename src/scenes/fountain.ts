@@ -1611,30 +1611,31 @@ export class FountainScene implements MvScene {
       return linearVec3FromHsl(c.h, c.s, c.l);
     };
 
-    const skyTop = mkLin(tone.dark, lerp(0.055, 0.28, coverMood), lerp(0.10, 0.38, coverMood), 0.38, 0.72, -8);
-    const skyMid = mkLin(tone.midDark, lerp(0.13, 0.44, coverMood), lerp(0.22, 0.58, coverMood), 0.45, 0.80, -2);
-    const skyHorizon = mkLin(tone.mid, lerp(0.26, 0.64, coverMood), lerp(0.38, 0.78, coverMood), 0.52, 0.88, 6);
-    const mistGlow = mkLin(tone.highlight, lerp(0.60, 0.78, coverMood), lerp(0.76, 0.90, coverMood), 0.48, 0.86, 8);
+    // Monochrome artwork supplies brightness but no useful hue: use a garden-at-dusk palette for the environment.
+    const skyTop = tone.mono ? linearVec3FromHsl(235, 0.48, lerp(0.10, 0.28, coverMood)) : mkLin(tone.dark, lerp(0.055, 0.28, coverMood), lerp(0.10, 0.38, coverMood), 0.38, 0.72, -8);
+    const skyMid = tone.mono ? linearVec3FromHsl(250, 0.48, lerp(0.20, 0.48, coverMood)) : mkLin(tone.midDark, lerp(0.13, 0.44, coverMood), lerp(0.22, 0.58, coverMood), 0.45, 0.80, -2);
+    const skyHorizon = tone.mono ? linearVec3FromHsl(285, 0.46, lerp(0.36, 0.68, coverMood)) : mkLin(tone.mid, lerp(0.26, 0.64, coverMood), lerp(0.38, 0.78, coverMood), 0.52, 0.88, 6);
+    const mistGlow = tone.mono ? linearVec3FromHsl(310, 0.32, lerp(0.70, 0.86, coverMood)) : mkLin(tone.highlight, lerp(0.60, 0.78, coverMood), lerp(0.76, 0.90, coverMood), 0.48, 0.86, 8);
 
-    const waterDeep = mkLin(tone.dark, lerp(0.05, 0.16, coverMood), lerp(0.09, 0.24, coverMood), 0.42, 0.74, -6);
-    const waterGlow = mkLin(tone.bright, 0.62, 0.80, 0.58, 0.92, 4);
-    const foamWhite = linearVec3FromHsl(tone.highHue, tone.mono ? 0.03 : 0.22, 0.94);
+    const waterDeep = tone.mono ? linearVec3FromHsl(210, 0.56, lerp(0.08, 0.20, coverMood)) : mkLin(tone.dark, lerp(0.05, 0.16, coverMood), lerp(0.09, 0.24, coverMood), 0.42, 0.74, -6);
+    const waterGlow = tone.mono ? linearVec3FromHsl(194, 0.62, 0.70) : mkLin(tone.bright, 0.62, 0.80, 0.58, 0.92, 4);
+    const foamWhite = linearVec3FromHsl(tone.mono ? 195 : tone.highHue, tone.mono ? 0.16 : 0.22, 0.94);
 
     // 花坛三色花海色板（主色、高光奶油亮瓣、邻近和谐辅色）+ 与封面色调微融的自然草本绿叶
-    const petalPrimary = mkLin(tone.mid, 0.48, 0.66, 0.58, 0.92, 0);
-    const petalBright = mkLin(tone.highlight, 0.76, 0.90, 0.42, 0.85, 10);
+    const petalPrimary = tone.mono ? linearVec3FromHsl(326, 0.60, 0.62) : mkLin(tone.mid, 0.48, 0.66, 0.58, 0.92, 0);
+    const petalBright = tone.mono ? linearVec3FromHsl(344, 0.55, 0.84) : mkLin(tone.highlight, 0.76, 0.90, 0.42, 0.85, 10);
     const analogousShift = ((tone.mainHue >= 280 || tone.mainHue <= 50) ? 26 : -26);
-    const petalAccent = mkLin(tone.bright, 0.54, 0.72, 0.58, 0.92, analogousShift);
+    const petalAccent = tone.mono ? linearVec3FromHsl(280, 0.50, 0.65) : mkLin(tone.bright, 0.54, 0.72, 0.58, 0.92, analogousShift);
 
     const leafHueDelta = ((tone.deepHue - 142 + 540) % 360) - 180;
-    const leafHue = (142 + leafHueDelta * 0.24 + 360) % 360;
-    const foliageDeep = linearVec3FromHsl(leafHue, tone.mono ? 0.06 : 0.42, lerp(0.11, 0.22, coverMood));
-    const foliageRim = linearVec3FromHsl((leafHue - 10 + 360) % 360, tone.mono ? 0.08 : 0.48, lerp(0.28, 0.46, coverMood));
+    const leafHue = tone.mono ? 145 : (142 + leafHueDelta * 0.24 + 360) % 360;
+    const foliageDeep = linearVec3FromHsl(leafHue, 0.42, lerp(0.11, 0.22, coverMood));
+    const foliageRim = linearVec3FromHsl((leafHue - 10 + 360) % 360, 0.48, lerp(0.28, 0.46, coverMood));
 
-    const stoneDark = linearVec3FromHsl(tone.deepHue, tone.mono ? 0.03 : 0.16, lerp(0.08, 0.22, coverMood));
-    const stoneLight = linearVec3FromHsl(tone.mainHue, tone.mono ? 0.04 : 0.20, lerp(0.18, 0.42, coverMood));
+    const stoneDark = linearVec3FromHsl(tone.mono ? 30 : tone.deepHue, tone.mono ? 0.12 : 0.16, lerp(0.08, 0.22, coverMood));
+    const stoneLight = linearVec3FromHsl(tone.mono ? 35 : tone.mainHue, tone.mono ? 0.14 : 0.20, lerp(0.18, 0.42, coverMood));
 
-    this.scene.background = colorFromHsl(tone.deepHue, tone.mono ? 0.04 : 0.45, lerp(0.06, 0.30, coverMood));
+    this.scene.background = colorFromHsl(tone.mono ? 235 : tone.deepHue, 0.45, lerp(0.06, 0.30, coverMood));
 
     // 2. 预构建确定性音乐事件
     const ev = buildFountainEvents(music, seed);
@@ -1678,7 +1679,7 @@ export class FountainScene implements MvScene {
       uWaterDeep: { value: waterDeep },
       uWaterGlow: { value: waterGlow },
       uFoamWhite: { value: foamWhite },
-      uCoverDeep: { value: mkLin(tone.dark, 0.16, 0.28, 0.45, 0.78, -6) },
+      uCoverDeep: { value: tone.mono ? linearVec3FromHsl(280, 0.45, 0.22) : mkLin(tone.dark, 0.16, 0.28, 0.45, 0.78, -6) },
       uPetalPrimary: { value: petalPrimary },
       uPetalBright: { value: petalBright },
       uPetalAccent: { value: petalAccent },

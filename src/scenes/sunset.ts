@@ -821,7 +821,7 @@ export class SunsetScene implements MvScene {
 
     const { palette, music } = init;
     const tone = extractCoverTone(init);
-    this.scene.background = colorFromHsl(tone.deepHue, tone.mono ? 0.04 : 0.55, 0.11);
+    this.scene.background = colorFromHsl(tone.mono ? 270 : tone.deepHue, 0.55, 0.11);
 
     this.ripples = buildLeadRipples(music, init.seed ?? 20261020);
     this.rippleTimes = Float64Array.from(this.ripples, r => r.t);
@@ -842,14 +842,16 @@ export class SunsetScene implements MvScene {
       const c = tuneCoverStop(stop, tone, minL, maxL, minS, maxS, bias);
       return linearVec3FromHsl(c.h, c.s, c.l);
     };
-    const skyUpper = mkLin(tone.dark, 0.42, 0.48, 0.46, 0.68, -5);
-    const skyMid = mkLin(tone.midDark, 0.56, 0.62, 0.56, 0.78, 0);
-    const skyVivid = mkLin(tone.mid, 0.68, 0.74, 0.68, 0.90, 3);
-    const skyWarm = mkLin(tone.bright, 0.79, 0.84, 0.74, 0.96, 6);
-    const skyAfterglow = mkLin(tone.highlight, 0.88, 0.92, 0.72, 0.98, 8);
-    const sunWarm = mkLin(tone.highlight, 0.93, 0.96, 0.65, 0.95, 8);
-    const sunRim = mkLin(tone.bright, 0.85, 0.90, 0.72, 0.96, 6);
-    const deepDeck = mkLin(tone.dark, 0.11, 0.15, 0.44, 0.65, -6);
+    // A monochrome cover has no hue to extract. Give the environment a coherent violet-to-peach sunset,
+    // while leaving uCover untouched so the artwork on the water keeps its original colors.
+    const skyUpper = tone.mono ? linearVec3FromHsl(270, 0.50, 0.42) : mkLin(tone.dark, 0.42, 0.48, 0.46, 0.68, -5);
+    const skyMid = tone.mono ? linearVec3FromHsl(315, 0.56, 0.55) : mkLin(tone.midDark, 0.56, 0.62, 0.56, 0.78, 0);
+    const skyVivid = tone.mono ? linearVec3FromHsl(345, 0.65, 0.65) : mkLin(tone.mid, 0.68, 0.74, 0.68, 0.90, 3);
+    const skyWarm = tone.mono ? linearVec3FromHsl(18, 0.70, 0.75) : mkLin(tone.bright, 0.79, 0.84, 0.74, 0.96, 6);
+    const skyAfterglow = tone.mono ? linearVec3FromHsl(30, 0.74, 0.84) : mkLin(tone.highlight, 0.88, 0.92, 0.72, 0.98, 8);
+    const sunWarm = tone.mono ? linearVec3FromHsl(35, 0.75, 0.94) : mkLin(tone.highlight, 0.93, 0.96, 0.65, 0.95, 8);
+    const sunRim = tone.mono ? linearVec3FromHsl(24, 0.88, 0.85) : mkLin(tone.bright, 0.85, 0.90, 0.72, 0.96, 6);
+    const deepDeck = tone.mono ? linearVec3FromHsl(270, 0.55, 0.13) : mkLin(tone.dark, 0.11, 0.15, 0.44, 0.65, -6);
 
     this.uniforms = {
       uCover: { value: init.cover },
